@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SSH Web 工作台</title>
+<script>
+/* 在样式加载前确定主题，避免刷新时闪烁 */
+(function () {
+  var t = null;
+  try { t = localStorage.getItem('ssh_workbench_theme'); } catch (e) {}
+  if (t !== 'light' && t !== 'dark') {
+    t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+  }
+  document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%233b82f6'/%3E%3Ctext x='32' y='44' font-size='36' text-anchor='middle' fill='white'%3E%E2%8C%98%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/vendor/xterm/xterm.css">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+
+<!-- ======================= 连接页 ======================= -->
+<div id="connectView" class="connect-view">
+  <button type="button" id="btnThemeConnect" class="theme-toggle js-theme-toggle" title="切换白天 / 黑夜模式"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg> 夜间模式</button>
+  <div class="connect-card">
+    <div class="brand">
+      <div class="brand-logo">⌘</div>
+      <div>
+        <h1>SSH Web 工作台</h1>
+        <p>在浏览器里连接远程机器：终端 · 文件 · 远程桌面 · 操作日志</p>
+      </div>
+    </div>
+
+    <form id="connectForm" autocomplete="off">
+      <div class="field-row">
+        <label class="field grow">
+          <span>主机地址</span>
+          <input id="fHost" type="text" placeholder="例如 192.168.1.10" required spellcheck="false">
+        </label>
+        <label class="field port">
+          <span>端口</span>
+          <input id="fPort" type="number" value="22" min="1" max="65535">
+        </label>
+      </div>
+      <label class="field">
+        <span>用户名</span>
+        <input id="fUser" type="text" placeholder="例如 root" required spellcheck="false">
+      </label>
+      <label class="field">
+        <span>密码</span>
+        <div class="pw-wrap">
+          <input id="fPass" type="password" placeholder="SSH 登录密码" autocomplete="current-password">
+          <button type="button" id="togglePw" class="ghost-mini">显示</button>
+        </div>
+      </label>
+      <label class="checkbox-line">
+        <input id="fRemember" type="checkbox" checked>
+        <span>记住账号和密码（加密保存在本机，下次可一键连接）</span>
+      </label>
+      <details class="key-box">
+        <summary>使用私钥登录（可选）</summary>
+        <textarea id="fKey" rows="4" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;粘贴私钥内容，填写后将优先使用私钥"></textarea>
+      </details>
+
+      <button type="submit" id="btnConnect" class="primary-btn">连接远程机器</button>
+      <div id="connectError" class="connect-error"></div>
+    </form>
+
+    <div class="accounts-block">
+      <div class="accounts-head">
+        <span>已保存的账户</span>
+        <span class="muted">点击卡片填充账号，点「连接」直接登录</span>
+      </div>
+      <div id="accountList" class="account-list"></div>
+    </div>
+
+    <div class="connect-tips">
+      连接成功后自动进入<b>远程桌面</b>：可视化操作对面机器（终端、文件上传、环境安装都在标签页里）；所有操作都会记录在页面最下方的日志。
+    </div>
+
+    <div class="connect-footer">
+      <button type="button" id="btnSelfCheck" class="link-btn">运行环境自检</button>
+      <span class="muted">·</span>
+      <button type="button" id="btnShutdownConnect" class="link-btn">退出本地服务</button>
+      <span class="muted connect-ver" id="backendVer"></span>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= 工作台 ======================= -->
+<div id="workspace" class="workspace hidden">
+  <header class="topbar">
+    <div class="brand-mini">
+      <div class="brand-logo">⌘</div>
+      <span class="brand-name">SSH 工作台</span>
+      <span id="connPill" class="conn-pill"><i class="dot"></i><span id="connText">未连接</span></span>
+    </div>
+
+    <nav class="tabs" id="tabs">
+      <button class="tab active" data-view="terminal">终端</button>
+      <button class="tab" data-view="files">文件</button>
+      <button class="tab" data-view="desktop">桌面</button>
+      <button class="tab tab-trainer" data-view="trainer"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg> 训练器</button>
+    </nav>
+
+    <div class="top-actions">
+      <button id="btnThemeTop" class="top-btn js-theme-toggle" title="切换白天 / 黑夜模式"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg> 夜间</button>
+      <button id="btnSysInfo" class="top-btn" title="查看远程机器硬件配置">
+        <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M9 3h6a2 2 0 0 1 2 2v1h1a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3h1V5a2 2 0 0 1 2-2zm0 3h6V5H9v1zm-3 3a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9a1 1 0 0 0-1-1H6zm2 2h8v2H8v-2zm0 4h8v2H8v-2z"/></svg>
+        配置详情
+      </button>
+      <button id="btnDisconnect" class="top-btn danger" title="断开当前 SSH 连接，返回登录页">断开</button>
+      <button id="btnShutdownTop" class="top-btn danger" title="关闭本地后端服务并退出启动器">退出服务</button>
+    </div>
+  </header>
+
+  <main class="main-area">
+    <!-- 终端 -->
+    <section id="view-terminal" class="view active">
+      <div id="terminalWrap" class="terminal-wrap">
+        <div id="terminal"></div>
+      </div>
+    </section>
+
+    <!-- 文件 -->
+    <section id="view-files" class="view">
+      <div id="dropZone" class="files-panel">
+        <div class="files-toolbar">
+          <button class="tool-btn" id="btnUp" title="上一级"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" x2="12" y1="19" y2="5"/><polyline points="5 12 12 5 19 12"/></svg> 上一级</button>
+          <div class="path-box">
+            <input id="pathInput" spellcheck="false" placeholder="/home/user">
+            <button class="tool-btn" id="btnGo">前往</button>
+          </div>
+          <button class="tool-btn" id="btnRefresh" title="刷新">刷新</button>
+          <button class="tool-btn" id="btnMkdir">新建文件夹</button>
+          <button class="tool-btn primary" id="btnUpload">上传文件</button>
+          <input type="file" id="fileInput" multiple hidden>
+        </div>
+        <div class="upload-progress hidden" id="uploadProgress">
+          <div class="bar"><div class="bar-fill" id="uploadBar"></div></div>
+          <span id="uploadText">正在上传…</span>
+        </div>
+        <div class="files-table-wrap">
+          <table class="files-table">
+            <thead>
+              <tr><th style="width:46%">名称</th><th style="width:12%">大小</th><th style="width:20%">修改时间</th><th style="width:22%">操作</th></tr>
+            </thead>
+            <tbody id="fileList"></tbody>
+          </table>
+          <div id="fileEmpty" class="file-empty hidden">空目录</div>
+        </div>
+        <div id="dropHint" class="drop-hint">松开鼠标，上传文件到当前目录</div>
+      </div>
+    </section>
+
+    <!-- 桌面：文件桌面（磁盘/文件图标映射） + 远程图形桌面（noVNC） -->
+    <section id="view-desktop" class="view">
+      <div class="desktop-panel">
+        <div class="desktop-toolbar">
+          <div class="desk-switch" role="tablist" aria-label="桌面模式">
+            <button type="button" class="desk-switch-btn active" id="btnDeskFiles" title="把对面机器的磁盘与文件以桌面图标映射到本页，可直接操作"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg> 文件桌面</button>
+            <button type="button" class="desk-switch-btn" id="btnDeskVnc" title="浏览器里的远程图形桌面（noVNC）"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg> 远程图形桌面</button>
+          </div>
+          <span id="vncStatus" class="vnc-status">尚未连接远程图形桌面</span>
+          <div class="desktop-actions" id="vncActions">
+            <button class="tool-btn primary" id="btnVncStart">检测 / 启动远程桌面</button>
+            <button class="tool-btn" id="btnVncInstall">一键安装桌面环境</button>
+            <button class="tool-btn" id="btnVncStop">停止桌面</button>
+            <button class="tool-btn" id="btnVncFull">全屏</button>
+            <button class="tool-btn danger" id="btnVncClose">断开画面</button>
+          </div>
+          <div class="desktop-actions hidden" id="fsActions">
+            <button class="tool-btn" id="fsBtnUp" title="返回上一级目录"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" x2="12" y1="19" y2="5"/><polyline points="5 12 12 5 19 12"/></svg> 上一级</button>
+            <button class="tool-btn" id="fsBtnNewFolder">新建文件夹</button>
+            <button class="tool-btn" id="fsBtnNewFile">新建文本文件</button>
+            <button class="tool-btn" id="fsBtnRefresh" title="刷新磁盘信息与当前目录">刷新</button>
+            <button class="tool-btn primary" id="fsBtnUpload">上传文件</button>
+            <input type="file" id="fsFileInput" multiple hidden>
+          </div>
+        </div>
+
+        <!-- 文件桌面：对面磁盘与文件 -> 图标映射 -->
+        <div id="fsDesktop" class="fs-desktop">
+          <div class="fs-topline">
+            <div class="fs-pathline">
+              <span class="fs-path-label">当前位置</span>
+              <div id="fsPathBar" class="fs-path-bar"></div>
+            </div>
+            <div class="fs-hint">双击进入文件夹 / 打开文件 · 右键更多操作 · 可直接把本地文件拖进来上传</div>
+          </div>
+          <div class="fs-progress hidden" id="fsProgress">
+            <div class="bar"><div class="bar-fill" id="fsUploadBar"></div></div>
+            <span id="fsUploadText">正在上传…</span>
+          </div>
+          <div class="fs-scroll" id="fsScroll">
+            <div class="fs-section-head"><span><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 5c0 2.5-4.03 4.5-9 4.5S3 7.5 3 5"/><path d="M3 5v14c0 2.5 4.03 4.5 9 4.5s9-2 9-4.5V5"/><path d="M3 12c0 2.5 4.03 4.5 9 4.5s9-2 9-4.5"/></svg> 磁盘与位置</span><span id="fsPlacesMeta" class="muted"></span></div>
+            <div id="fsPlacesGrid" class="fs-grid"></div>
+            <div class="fs-section-head"><span id="fsDirTitle"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg> 当前文件夹</span><span id="fsDirMeta" class="muted"></span></div>
+            <div id="fsGrid" class="fs-grid"></div>
+            <div id="fsEmpty" class="fs-empty hidden">这个文件夹是空的 —— 可以把本地文件拖进来上传，或在空白处右键新建文件夹 / 文本文件。</div>
+          </div>
+          <div id="fsDropHint" class="fs-drop-hint">松开鼠标，把本地文件上传到当前文件夹</div>
+        </div>
+
+        <!-- 远程图形桌面 -->
+        <div id="vncContainer" class="vnc-container hidden">
+          <div id="vncOverlay" class="vnc-overlay">
+            <div class="vnc-overlay-card">
+              <h3 id="vncOverlayTitle">正在接入远程桌面…</h3>
+              <p id="vncOverlayText">连接成功后会自动检测并启动对面机器的图形桌面，画面直接在本页展开，操作方式和本地桌面一样。</p>
+              <div class="vnc-overlay-actions">
+                <button class="tool-btn primary" id="btnVncRetry">检测 / 启动远程桌面</button>
+                <button class="tool-btn" id="btnVncInstall2" hidden>一键安装桌面环境</button>
+              </div>
+              <p class="muted">画面通过 SSH 隧道加密传输，VNC 端口只监听远端 127.0.0.1，不对外暴露。没有图形桌面时，可切换到上方「文件桌面」用图标直接操作对面磁盘与文件。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <!-- 训练器：丹炉控制台 + 图标桌面 + 训练/上传/输出/UI 面板 -->
+    <section id="view-trainer" class="view">
+      <div class="tr-root">
+        <!-- 丹炉总览状态条 -->
+        <div class="tr-topbar">
+          <div class="tr-danlu-cards" id="trDanluCards">
+            <div class="tr-danlu-card"><div class="muted small">正在探测机器与丹炉状态…</div></div>
+          </div>
+          <div class="tr-hub-side-btns">
+            <button class="tool-btn small primary" id="trBtnCustomDanlu"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> 其他训练器</button>
+            <button class="tool-btn small" id="trBtnBuiltinPull"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg> 内置丹炉拉取</button>
+            <button class="tool-btn small" id="trBtnPullModel"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg> 底模拉取</button>
+          </div>
+          <div class="tr-hw-box">
+            <div class="tr-hw-gpu" id="trGpuText">GPU 检测中…</div>
+            <div class="tr-hw-disk muted" id="trDiskText">磁盘检测中…</div>
+            <div class="tr-hw-actions">
+              <button class="tool-btn small" id="trBtnRefresh">刷新状态</button>
+              <button class="tool-btn small" id="trBtnMakeDesktop">生成对面桌面图标</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="trRunningBar" class="tr-running-bar hidden"></div>
+
+        <div class="tr-body">
+          <!-- 左侧：图标桌面（参照参考页图标风格） -->
+          <aside class="tr-icon-desk">
+            <div class="tr-id-head" id="trIdHead"><div class="tr-id-title"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg><span>丹炉桌面图标</span></div><span class="muted">点击图标打开功能</span></div>
+            <div class="tr-icon-scope" id="trIconScope"></div>
+            <div class="tr-id-grid" id="trIconGrid"></div>
+            <div class="tr-id-tip" id="trIconTip">图标由系统按训练器目录自动解析生成；检测到图形桌面时会同步写入远端桌面。</div>
+          </aside>
+
+          <!-- 右侧：当前功能面板 -->
+          <div class="tr-panels">
+            <!-- 0. 训练任务（默认） -->
+            <div class="tr-panel" data-tr-panel="train">
+              <div class="tr-panel-head">
+                <div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg> 新建训练任务</h3><div class="muted small">选好丹炉预设 → 选训练集和底模 → 开始训练，完成后权重自动出现在「训练完成输出」</div></div>
+                <div class="tr-preset-tabs" id="trPresetTabs">
+                  <button class="tr-preset-btn active" data-preset="anima">秋叶 · Anima LoRA</button>
+                  <button class="tr-preset-btn" data-preset="moss">AI Toolkit · MOSS-Image</button>
+                  <button class="tr-preset-btn" data-preset="krea2">AI Toolkit · Krea2</button>
+                </div>
+              </div>
+              <div class="tr-preset-banner" id="trPresetBanner"></div>
+              <form id="trTrainForm" class="tr-form" onsubmit="return false">
+                <div class="tr-field span2">
+                  <label>底模路径 <span class="tr-tag" id="trModelHint">已自动填入</span></label>
+                  <div class="tr-inline">
+                    <input id="trBaseModel" spellcheck="false" placeholder="底模 .safetensors 或模型目录的远端绝对路径">
+                    <button type="button" class="tool-btn" id="trPickModel">选底模</button>
+                  </div>
+                </div>
+                <div class="tr-field span2">
+                  <label>训练集目录（远端） <span class="tr-tag">支持直接选已建数据集</span></label>
+                  <div class="tr-inline">
+                    <select id="trDatasetSelect" style="max-width:220px"><option value="">选择训练集目录…</option></select>
+                    <input id="trDatasetDir" spellcheck="false" placeholder="/root/autodl-tmp/danlu/datasets/...">
+                    <button type="button" class="tool-btn" id="trGoUpload">上传数据</button>
+                  </div>
+                </div>
+                <div class="tr-field"><label>输出目录</label><input id="trOutputDir" spellcheck="false"></div>
+                <div class="tr-field"><label>输出名称（权重前缀）</label><input id="trOutputName" spellcheck="false"></div>
+                <div class="tr-field"><label>训练步数 (steps)</label><input id="trSteps" type="number" min="1" value="1500"></div>
+                <div class="tr-field"><label>保存步数 (save_every)</label><input id="trSaveEvery" type="number" min="1" value="500"></div>
+                <div class="tr-field"><label>学习率 (learning_rate)</label><input id="trLr" value="0.0001"></div>
+                <div class="tr-field"><label>批量大小 (batch_size)</label><input id="trBatchSize" type="number" min="1" value="1"></div>
+                <div class="tr-field"><label>分辨率 (resolution)</label><input id="trResolution" type="number" min="64" step="64" value="1024"></div>
+                <div class="tr-field">
+                  <label>网络维度 (dim / alpha)</label>
+                  <div class="tr-inline"><input id="trDim" type="number" min="1" value="16" style="width:50%"><input id="trAlpha" type="number" min="1" value="16" style="width:50%"></div>
+                </div>
+                <div class="tr-field"><label>触发词 (trigger word，可选)</label><input id="trTrigger" placeholder="例如 ohwx_sks，上传到训练集时也可自动写入标签"></div>
+                <div class="tr-field">
+                  <label>重复次数 (num_repeats) / GPU</label>
+                  <div class="tr-inline">
+                    <input id="trRepeats" type="number" min="1" value="1" style="width:50%">
+                    <select id="trGpu"><option value="0">GPU 0</option><option value="1">GPU 1</option></select>
+                  </div>
+                </div>
+                <div class="tr-field" id="trVaeField"><label>VAE / 文本编码器路径 <span class="muted small">(默认已填好，一般不用改)</span></label>
+                  <input id="trVaePath" spellcheck="false" placeholder="VAE 路径">
+                  <input id="trTePath" spellcheck="false" style="margin-top:5px" placeholder="文本编码器 / Qwen3 路径">
+                </div>
+                <details class="tr-advanced span2">
+                  <summary>高级参数覆盖（JSON 可选，会合并进配置）与导入/导出</summary>
+                  <textarea id="trExtra" rows="2" placeholder='例如秋叶加 {"unet_lr": 0.00005}，AI Toolkit 加 {"train": {"lr": 0.00005}}' spellcheck="false"></textarea>
+                  <div class="tr-inline" style="margin-top:8px">
+                    <input id="trConfigFileName" placeholder="配置文件名，如 my-anima.toml" style="max-width:240px">
+                    <button type="button" class="tool-btn" id="trBtnSaveConfig">保存配置到远端</button>
+                    <button type="button" class="tool-btn" id="trBtnExportConfig">导出配置到本地</button>
+                    <button type="button" class="tool-btn" id="trBtnImportConfig">从本地导入</button>
+                    <input type="file" id="trImportFileInput" accept=".json,.toml,.yaml,.yml,.txt" hidden>
+                  </div>
+                </details>
+                <div class="tr-form-actions span2">
+                  <button type="button" class="tool-btn primary big" id="trBtnStartTrain"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg> 开始训练</button>
+                  <span class="muted small" id="trFormMsg">训练在远端后台运行，关闭浏览器也不会中断</span>
+                </div>
+              </form>
+
+              <div class="tr-jobs-box">
+                <div class="tr-sub-head"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg> 训练任务列表 <button class="tool-btn small" id="trBtnRefreshJobs">刷新</button></div>
+                <div id="trJobList" class="tr-job-list"><div class="muted small">加载中…</div></div>
+              </div>
+            </div>
+
+            <!-- 1. 上传训练集 -->
+            <div class="tr-panel hidden" data-tr-panel="dataset">
+              <div class="tr-panel-head"><div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg> 上传训练集</h3><div class="muted small">支持选择整个本地文件夹（保留子目录与 Kohya 的「10_角色名」分层），上传后自动出现在两个丹炉内部的训练集选择里</div></div></div>
+              <div class="tr-card">
+                <div class="tr-form">
+                  <div class="tr-field"><label>目标训练集名称（或绝对路径）</label><input id="trDsName" value="anima_dataset"></div>
+                  <div class="tr-field"><label>自动打标签触发词（可选）</label><input id="trDsTrigger" placeholder="例如：anima_char, 1girl"></div>
+                </div>
+                <div class="tr-drop" id="trDsDrop">
+                  <div class="tr-drop-text">把本地文件或整个文件夹拖到这里，或</div>
+                  <div class="tr-inline tr-drop-btns">
+                    <button type="button" class="tool-btn primary small" id="trDsPickFiles"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg> 选择文件（可多选）</button>
+                    <button type="button" class="tool-btn small" id="trDsPickFolder"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg> 选择文件夹</button>
+                  </div>
+                  <input type="file" id="trDsFileInput" multiple hidden>
+                  <input type="file" id="trDsFolderInput" webkitdirectory directory multiple hidden>
+                </div>
+                <div class="tr-ds-opts">
+                  <label><input type="checkbox" id="trDsSkipExisting" checked> 断点续传：跳过远端同名同大小文件</label>
+                  <label><input type="checkbox" id="trDsSyncDanlu" checked> 同步到两个丹炉内部训练集列表</label>
+                </div>
+                <div class="tr-inline" style="margin-top:10px; flex-wrap: wrap;">
+                  <button type="button" class="tool-btn primary" id="trDsUploadBtn">开始上传</button>
+                  <button type="button" class="tool-btn" id="trDsDiagBtn"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg> 网络/链路诊断</button>
+                  <button type="button" class="tool-btn small" id="trDsClearBtn">清空待传</button>
+                  <span class="muted small" id="trDsUploadMsg">未选择文件</span>
+                </div>
+                <details class="tr-ds-pending hidden" id="trDsPendingBox">
+                  <summary id="trDsPendingSummary">待传文件明细</summary>
+                  <div id="trDsPendingList" class="tr-ds-pending-list"></div>
+                </details>
+                <div class="fs-progress hidden" id="trDsProgress" style="margin-top:12px">
+                  <div class="bar"><div class="bar-fill" id="trDsBar"></div></div><span id="trDsPct">0%</span>
+                  <div class="tr-ds-speed muted small" id="trDsSpeedText"></div>
+                </div>
+                <div id="trDsResult" class="tr-ds-result hidden"></div>
+                <div id="trDsDiagBox" class="tr-ds-diag hidden"></div>
+              </div>
+              <div class="tr-card tr-ds-vis-card">
+                <div class="tr-sub-head" style="margin-top:0"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg> 丹炉内部训练集可见性
+                  <button class="tool-btn small" id="trDsSyncBtn">立即同步目录映射</button>
+                </div>
+                <div class="muted small" style="margin-bottom:8px">两个丹炉内部的训练集下拉/弹窗各自扫描自己的目录；开启同步后它们共同指向上面的共享目录，上传完即可在丹炉里直接选中：</div>
+                <div id="trDsDanluVis" class="tr-ds-vis"><div class="muted small">打开「上传训练集」面板后自动检测…</div></div>
+              </div>
+              <div class="tr-sub-head"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg> 已有训练集 <button class="tool-btn small" id="trDsRefresh">刷新</button></div>
+              <div id="trDsList" class="tr-ds-grid"></div>
+              <div class="tr-card hidden" id="trDsDetail">
+                <div class="tr-sub-head" id="trDsDetailTitle">目录内容</div>
+                <div class="tr-inline" style="margin-bottom:8px">
+                  <input id="trDsBatchCaption" placeholder="给目录内无标注图片批量写这个标签" style="flex:1">
+                  <button class="tool-btn small" id="trDsWriteCaption">批量写标注</button>
+                </div>
+                <div id="trDsFileList" class="tr-file-list"></div>
+              </div>
+            </div>
+
+            <!-- 2. 训练结果输出 -->
+            <div class="tr-panel hidden" data-tr-panel="outputs">
+              <div class="tr-panel-head">
+                <div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg> 训练完成输出</h3><div class="muted small" id="trOutRoot">扫描训练输出目录中的 .safetensors 权重</div></div>
+                <button class="tool-btn" id="trOutRefresh">刷新输出目录</button>
+              </div>
+              <div class="tr-table-wrap"><table class="tr-table">
+                <thead><tr><th>文件名</th><th>大小</th><th>修改时间</th><th>所在目录</th><th>操作</th></tr></thead>
+                <tbody id="trOutBody"><tr><td colspan="5" class="muted">暂无数据</td></tr></tbody>
+              </table></div>
+            </div>
+
+            <!-- 3. 训练日志 -->
+            <div class="tr-panel hidden" data-tr-panel="logs">
+              <div class="tr-panel-head">
+                <div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/><line x1="10" x2="8" y1="9" y2="9"/></svg> 训练日志（实时跟踪）</h3><div class="muted small" id="trLogCurrent">选择一个训练任务或安装日志查看</div></div>
+                <div class="tr-inline">
+                  <label class="tr-check"><input type="checkbox" id="trLogAuto" checked> 自动刷新</label>
+                  <button class="tool-btn small" id="trLogRefreshNow">立即刷新</button>
+                </div>
+              </div>
+              <div class="tr-log-files" id="trLogFiles"></div>
+              <pre class="tr-log-pre" id="trLogPre">暂无日志输出</pre>
+            </div>
+
+            <!-- 4. 底模管理 / 上传 -->
+            <div class="tr-panel hidden" data-tr-panel="models">
+              <div class="tr-panel-head"><div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg> 底模管理</h3><div class="muted small">底模上传后自动同步进所选丹炉的模型目录；也可从内置链接一键拉取（自动切换国内/国外源）</div></div><div class="tr-inline"><button class="tool-btn small primary" id="trModelsPullBtn">↓ 在线拉取底模</button><button class="tool-btn small" id="trModelsRefresh">刷新</button></div></div>
+              <div id="trModelCards" class="tr-model-cards"></div>
+              <div class="tr-card" style="margin-top:14px">
+                <h4 style="margin:0 0 10px"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg> 上传本地底模到丹炉</h4>
+                <div class="tr-inline">
+                  <select id="trModelUploadDanlu" style="max-width:200px"><option value="aitoolkit">AI Toolkit 丹炉</option><option value="akiba">秋叶训练器</option></select>
+                  <input id="trModelUploadSubdir" value="user_models" placeholder="子目录名" style="max-width:180px">
+                  <input type="file" id="trModelUploadInput" accept=".safetensors,.pt,.ckpt" multiple>
+                  <button class="tool-btn primary" id="trModelUploadBtn">上传底模</button>
+                </div>
+                <div class="fs-progress hidden" id="trModelUpProgress" style="margin-top:10px"><div class="bar"><div class="bar-fill" id="trModelUpBar"></div></div><span id="trModelUpText">上传中…</span></div>
+              </div>
+              <div class="tr-sub-head">其它可用模型文件</div>
+              <div id="trOtherModels" class="tr-other-models"></div>
+            </div>
+
+            <!-- 5. 丹炉 UI 启动器 -->
+            <div class="tr-panel hidden" data-tr-panel="webui">
+              <div class="tr-panel-head">
+                <div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" x2="22" y1="12" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg> 丹炉 WebUI 启动器</h3><div class="muted small" id="trWebuiHint">通过 SSH 隧道把对面丹炉 UI 映射到本地安全端口，点击「内嵌显示」直接在此页操作</div></div>
+                <div class="tr-inline">
+                  <select id="trWebuiSelect" style="max-width:220px"></select>
+                  <button class="tool-btn small primary" id="trWebuiOpenSel">启动并显示所选丹炉</button>
+                  <button class="tool-btn small" id="trWbOpenExt">在新窗口打开</button>
+                </div>
+              </div>
+              <div id="trIframeEmpty" class="tr-iframe-empty">
+                <p>请选择上方要显示的丹炉界面（如果 UI 尚未启动，点击后会自动启动并打开）</p>
+                <div class="tr-inline" style="justify-content:center">
+                  <button class="tool-btn primary" id="trWbStartAitk" onclick="document.getElementById('trWebuiOpenSel').click()">启动并显示所选丹炉 UI</button>
+                  <button class="tool-btn" id="trWbEmptyAdd">添加其他训练器</button>
+                  <span id="trWbStartAkiba" style="display:none"></span>
+                </div>
+              </div>
+              <iframe id="trWebuiFrame" class="tr-webui-frame hidden" title="丹炉 WebUI"></iframe>
+            </div>
+
+            <!-- 6. 路径配置 -->
+            <div class="tr-panel hidden" data-tr-panel="paths">
+              <div class="tr-panel-head"><div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg> 路径配置</h3><div class="muted small">对应参考页里的「路径配置.txt / 导入设置.toml」</div></div></div>
+              <div class="tr-form" id="trPathsForm"></div>
+              <div class="tr-inline" style="margin-top:10px">
+                <button class="tool-btn primary" id="trPathsSave">保存路径配置</button>
+                <span class="muted small" id="trPathsMsg"></span>
+              </div>
+              <div class="tr-sub-head">远端 TOML 配置文件预览</div>
+              <pre class="tr-toml-pre" id="trPathsToml"></pre>
+            </div>
+
+            <!-- 7. 安装 / 自检 -->
+            <div class="tr-panel hidden" data-tr-panel="install">
+              <div class="tr-panel-head"><div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg> 丹炉安装 / 环境自检</h3><div class="muted small">拉取或修复内置的 AI Toolkit、秋叶训练器；也可在顶部点「其他训练器」添加自定义训练器</div></div></div>
+              <div class="tr-inline" style="flex-wrap:wrap;gap:10px">
+                <button class="tool-btn primary" data-tr-install="aitoolkit">检查 / 安装 AI Toolkit</button>
+                <button class="tool-btn primary" data-tr-install="akiba">检查 / 安装 秋叶训练器</button>
+                <button class="tool-btn" data-tr-install="all">全部检查安装</button>
+                <label class="tr-check"><input type="checkbox" id="trInstallRepair"> 强制重新构建环境(repair)</label>
+              </div>
+              <div class="tr-sub-head" style="margin-top:16px">安装进度日志 <span class="muted small" id="trInstallStatus"></span></div>
+              <pre class="tr-log-pre" id="trInstallPre" style="height:420px">尚未启动安装任务。未安装的机器可点上方按钮一键拉取仓库并自动安装环境。</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 底部日志 -->
+  <footer id="logPanel" class="log-panel">
+    <div class="log-head">
+      <div class="log-title">
+        <span class="log-icon"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/><line x1="10" x2="8" y1="9" y2="9"/></svg></span> 操作日志
+        <span id="logCount" class="log-count">0</span>
+      </div>
+      <div class="log-tools">
+        <select id="logFilter">
+          <option value="">全部分类</option>
+          <option value="连接">连接</option>
+          <option value="终端">终端</option>
+          <option value="文件">文件</option>
+          <option value="桌面">桌面</option>
+          <option value="训练">训练</option>
+          <option value="系统">系统</option>
+        </select>
+        <input id="logSearch" placeholder="搜索日志…" spellcheck="false">
+        <button class="tool-btn" id="btnExportTxt">导出 TXT</button>
+        <button class="tool-btn" id="btnExportJson">导出 JSON</button>
+        <button class="tool-btn" id="btnExportCsv">导出 CSV</button>
+        <button class="tool-btn" id="btnLogCollapse" title="折叠/展开"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg></button>
+      </div>
+    </div>
+    <div id="logBody" class="log-body"></div>
+  </footer>
+</div>
+
+<!-- ======================= 配置详情抽屉 ======================= -->
+<div id="sysDrawerMask" class="drawer-mask hidden"></div>
+<aside id="sysDrawer" class="sys-drawer">
+  <div class="drawer-head">
+    <div>
+      <h2>配置详情</h2>
+      <p id="sysHostLabel" class="muted">—</p>
+    </div>
+    <div class="drawer-head-actions">
+      <button class="tool-btn" id="btnSysRefresh">刷新</button>
+      <button class="tool-btn" id="btnSysClose">关闭</button>
+    </div>
+  </div>
+  <div id="sysBody" class="drawer-body">
+    <div class="sys-loading">正在读取远程机器硬件信息…</div>
+  </div>
+</aside>
+
+<!-- ======================= 文件编辑弹窗 ======================= -->
+<div id="editorModal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span id="editorPath" class="editor-path">—</span>
+      <div>
+        <button class="tool-btn primary" id="btnEditorSave">保存</button>
+        <button class="tool-btn" id="btnEditorClose">关闭</button>
+      </div>
+    </div>
+    <textarea id="editorContent" spellcheck="false"></textarea>
+  </div>
+</div>
+
+<!-- ======================= 环境自检弹窗 ======================= -->
+<div id="selfcheckModal" class="modal hidden">
+  <div class="modal-card selfcheck-card">
+    <div class="modal-head">
+      <span class="selfcheck-title">本地运行环境自检</span>
+      <div>
+        <button class="tool-btn primary" id="btnSelfCheckAgain">重新自检</button>
+        <button class="tool-btn" id="btnSelfCheckClose">关闭</button>
+      </div>
+    </div>
+    <div id="selfcheckBody" class="selfcheck-body"></div>
+  </div>
+</div>
+
+<!-- ======================= 图片预览弹窗 ======================= -->
+<div id="previewModal" class="modal hidden">
+  <div class="modal-card preview-card">
+    <div class="modal-head">
+      <span id="previewPath" class="editor-path">—</span>
+      <div>
+        <button class="tool-btn" id="btnPreviewDownload">下载</button>
+        <button class="tool-btn" id="btnPreviewClose">关闭</button>
+      </div>
+    </div>
+    <div class="preview-body"><img id="previewImg" alt="图片预览"></div>
+  </div>
+</div>
+
+<!-- 文件桌面右键菜单 -->
+<div id="fsMenu" class="fs-menu hidden"></div>
+
+<!-- 轻提示 -->
+<div id="toastWrap" class="toast-wrap"></div>
+
+
+<!-- ======================= 添加其他训练器弹窗 ======================= -->
+<div id="danluModal" class="modal hidden">
+  <div class="modal-card hub-modal-card">
+    <div class="modal-head">
+      <span style="font-weight:700;font-size:15px"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg> 添加 / 拉取其他训练器</span>
+      <div><button class="tool-btn" id="danluModalClose">关闭</button></div>
+    </div>
+    <div class="hub-modal-body">
+      <div class="tr-preset-tabs" style="margin-bottom:14px">
+        <button class="tr-preset-btn active" data-dl-tab="git" type="button">Git 仓库拉取</button>
+        <button class="tr-preset-btn" data-dl-tab="upload" type="button">上传本地压缩包</button>
+        <button class="tr-preset-btn" data-dl-tab="dir" type="button">登记远端已有目录</button>
+      </div>
+
+      <div data-dl-pane="git">
+        <div class="tr-form">
+          <div class="tr-field"><label>显示名称（可留空自动取仓库名）</label><input id="dlGitName" placeholder="例如：kohya_ss / musubi-tuner / 我的训练器"></div>
+          <div class="tr-field"><label>Git 仓库地址 *</label><input id="dlGitUrl" placeholder="https://github.com/用户名/仓库名.git" spellcheck="false"></div>
+          <div class="tr-field"><label>分支（可选）</label><input id="dlGitBranch" placeholder="main / master"></div>
+          <div class="tr-field"><label>WebUI 端口（0=自动分配）</label><input id="dlGitPort" type="number" value="0"></div>
+          <div class="tr-field span2"><label>远端存放目录（可选，默认自动放在用户家目录下）</label><input id="dlGitDir" placeholder="留空按当前机器家目录自动推导" spellcheck="false"></div>
+          <div class="tr-field span2"><label>依赖安装命令（可选，留空则自动识别 requirements.txt）</label><input id="dlGitInstall" placeholder="例如 pip install -r requirements.txt" spellcheck="false"></div>
+          <div class="tr-field span2"><label>UI 启动命令（可选，留空自动解析入口；支持 {dir} {port} {python} 占位）</label><input id="dlGitStart" placeholder="例如 {python} -m streamlit run app.py --server.port {port}" spellcheck="false"></div>
+        </div>
+        <div class="tr-ds-opts" style="margin-top:8px">
+          <label><input type="checkbox" id="dlGitSubmodules"> 拉取子模块 (submodules)</label>
+          <label><input type="checkbox" id="dlGitStartAfter" checked> 拉取完成后自动尝试启动 UI</label>
+        </div>
+      </div>
+
+      <div data-dl-pane="upload" class="hidden">
+        <div class="tr-drop" id="dlUploadDrop">
+          <div class="tr-drop-text" id="dlUploadText">拖拽训练器压缩包到这里，或点击选择（.zip / .tar.gz / .tgz / .tar）</div>
+          <button type="button" class="tool-btn primary small" id="dlPickArchiveBtn">选择压缩包</button>
+          <input type="file" id="dlArchiveInput" accept=".zip,.tar,.gz,.tgz" hidden>
+        </div>
+        <div class="tr-form" style="margin-top:12px">
+          <div class="tr-field"><label>显示名称（可留空）</label><input id="dlUpName" placeholder="留空取压缩包名"></div>
+          <div class="tr-field"><label>WebUI 端口（0=自动分配）</label><input id="dlUpPort" type="number" value="0"></div>
+          <div class="tr-field span2"><label>UI 启动命令（可选）</label><input id="dlUpStart" placeholder="留空按解析出的入口自动启动" spellcheck="false"></div>
+          <div class="tr-field span2"><label>安装命令（可选）</label><input id="dlUpInstall" placeholder="例如 pip install -r requirements.txt" spellcheck="false"></div>
+        </div>
+        <div class="tr-ds-opts" style="margin-top:8px">
+          <label><input type="checkbox" id="dlUpAutoInstall" checked> 自动安装依赖</label>
+          <label><input type="checkbox" id="dlUpAutoStart" checked> 自动启动 UI 并生成图标</label>
+        </div>
+        <div class="fs-progress hidden" id="dlUpProgress" style="margin-top:10px"><div class="bar"><div class="bar-fill" id="dlUpBar"></div></div><span id="dlUpPct">0%</span></div>
+      </div>
+
+      <div data-dl-pane="dir" class="hidden">
+        <p class="muted small">如果远端已经下载好训练器目录（例如非 root 家目录、自定义数据盘路径），直接登记即可立即解析并生成 UI 与操作图标。</p>
+        <div class="tr-form">
+          <div class="tr-field span2"><label>远端目录绝对路径 *</label><input id="dlDirPath" placeholder="/home/user/my-trainer 或 /root/autodl-tmp/xxx" spellcheck="false"></div>
+          <div class="tr-field"><label>显示名称（可选）</label><input id="dlDirName" placeholder="留空取目录名"></div>
+          <div class="tr-field"><label>WebUI 端口（0=按解析/自动分配）</label><input id="dlDirPort" type="number" value="0"></div>
+          <div class="tr-field span2"><label>UI 启动命令（可选）</label><input id="dlDirStart" placeholder="留空自动解析" spellcheck="false"></div>
+        </div>
+      </div>
+
+      <div class="tr-form-msg" id="dlModalMsg" style="margin-top:12px">提交后会自动解析训练器内部文件（入口、端口、模型/数据集/输出目录、训练与打标脚本），生成顶部选择卡片和可视化操作图标。</div>
+      <div class="tr-inline" style="margin-top:12px;justify-content:flex-end">
+        <button class="tool-btn" id="dlModalCancel" type="button">取消</button>
+        <button class="tool-btn primary" id="dlModalSubmit" type="button">开始拉取 / 解析并生成界面</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= 底模在线拉取弹窗 ======================= -->
+<div id="modelPullModal" class="modal hidden">
+  <div class="modal-card hub-modal-card" style="width:920px">
+    <div class="modal-head">
+      <span style="font-weight:700;font-size:15px"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg> 底模拉取中心（内置链接 · 国内/国外源自动切换）</span>
+      <div><button class="tool-btn" id="mpCloseBtn">关闭</button></div>
+    </div>
+    <div class="hub-modal-body">
+      <div class="tr-form">
+        <div class="tr-field">
+          <label>目标丹炉（底模直接写入该丹炉的模型目录）</label>
+          <select id="mpDanlu"></select>
+        </div>
+        <div class="tr-field">
+          <label>下载源策略</label>
+          <select id="mpMode">
+            <option value="auto">自动切换（优先国内 ModelScope / hf-mirror，失败自动切国外）</option>
+            <option value="cn">国内源优先（ModelScope → hf-mirror → HuggingFace）</option>
+            <option value="global">国外源优先（HuggingFace 官方 → hf-mirror → ModelScope）</option>
+          </select>
+        </div>
+      </div>
+      <div class="muted small" id="mpTargetDirText" style="margin:4px 0 10px">目标模型目录解析中…</div>
+      <div class="tr-sub-head" style="margin-top:4px">选择内置底模</div>
+      <div class="mp-cat-grid" id="mpCatGrid"><div class="muted small">加载内置底模目录中…</div></div>
+      <details style="margin-top:10px">
+        <summary class="muted small" style="cursor:pointer">高级选项：自定义模型直链 URL / HF Token（受限仓库需填写 Token）</summary>
+        <div style="margin-top:8px">
+          <label class="muted small">自定义下载链接（一行一个；选择后优先于上方内置卡片）</label>
+          <textarea id="mpCustomUrls" rows="2" style="width:100%;margin-top:4px" placeholder="https://huggingface.co/.../resolve/main/xxx.safetensors" spellcheck="false"></textarea>
+          <div class="tr-inline" style="margin-top:6px">
+            <input id="mpHfToken" type="password" placeholder="HF Token（可选，仅发往 huggingface 域名）" style="flex:1" spellcheck="false">
+          </div>
+        </div>
+      </details>
+
+      <div class="mp-progress-box" style="margin-top:14px">
+        <div class="tr-inline" style="justify-content:space-between">
+          <b id="mpStatusText" style="font-size:13px">未开始拉取</b>
+          <span id="mpPctText" class="muted small">0%</span>
+        </div>
+        <div class="fs-progress" style="margin-top:6px"><div class="bar"><div class="bar-fill" id="mpBar" style="width:0%"></div></div></div>
+        <div class="muted small" id="mpFileText" style="margin-top:4px"></div>
+      </div>
+
+      <div id="mpFailBox" class="mp-fail-box hidden">
+        <b><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg> 底模拉取失败</b>
+        <div id="mpFailReason" style="margin:4px 0 8px"></div>
+        <div class="tr-inline">
+          <button class="tool-btn primary small" id="mpManualUploadBtn" type="button"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg> 改为手动上传本地底模</button>
+          <button class="tool-btn small" id="mpRetryBtn" type="button">换源重试</button>
+          <input type="file" id="mpManualFileInput" accept=".safetensors,.pt,.ckpt" multiple hidden>
+        </div>
+      </div>
+
+      <pre class="tr-log-pre" id="mpLogPre" style="height:250px;margin-top:10px">拉取日志实时显示在这里…</pre>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= 通用后台任务进度弹窗 ======================= -->
+<div id="taskModal" class="modal hidden">
+  <div class="modal-card hub-modal-card" style="width:900px">
+    <div class="modal-head">
+      <span id="taskModalTitle" style="font-weight:700;font-size:14.5px">后台任务</span>
+      <div><button class="tool-btn" id="taskModalClose">关闭（任务继续在远端运行）</button></div>
+    </div>
+    <div class="hub-modal-body">
+      <div class="tr-inline" style="justify-content:space-between">
+        <b id="taskModalStatus">运行中…</b>
+        <span id="taskModalBadge" class="tr-badge">running</span>
+      </div>
+      <div class="fs-progress" id="taskModalProgWrap" style="margin-top:8px"><div class="bar"><div class="bar-fill" id="taskModalBar"></div></div></div>
+      <div id="taskModalSummary" class="muted small" style="margin-top:8px"></div>
+      <pre class="tr-log-pre" id="taskModalLog" style="height:400px;margin-top:10px">等待日志输出…</pre>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= 通用详情/工具运行弹窗 ======================= -->
+<div id="hubInfoModal" class="modal hidden">
+  <div class="modal-card hub-modal-card" style="width:860px">
+    <div class="modal-head">
+      <span id="hubInfoTitle" style="font-weight:700;font-size:14.5px">详情</span>
+      <div><button class="tool-btn" id="hubInfoClose">关闭</button></div>
+    </div>
+    <div class="hub-modal-body" id="hubInfoBody"></div>
+  </div>
+</div>
+
+<script src="/vendor/xterm/xterm.js"></script>
+<script src="/vendor/xterm/addon-fit.js"></script>
+<script type="module" src="/js/app.js"></script>
+</body>
+</html>
