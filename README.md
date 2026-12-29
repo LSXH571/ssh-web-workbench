@@ -151,4 +151,3 @@ python build_exe.py
 - 修复内置丹炉拉取、启动脚本模板变量未替换、执行时输出字面量 `{_q(...)}` 导致脚本出错的问题。
 - 修复训练器页面卡顿与并发操作偶发死锁的问题。
 - 补回仓库上一上传版漏传的 `ssh-web-workbench/trainer.py`（缺失会导致源码运行报 `ModuleNotFoundError: No module named 'trainer'`），并补充 `.gitignore`（忽略 `data/` 账号凭据、`logs/` 日志等）与 `.gitattributes`。
-- 版本号统一更新为 `V1.0.1`（`server.py`、`launcher.py`、`start.bat` 及重新打包的 `SSH工作台启动器.exe`），包内不含任何账号、密码或运行日志。
