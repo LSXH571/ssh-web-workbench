@@ -1,6 +1,6 @@
 # SSH Web 工作台（SSH Web Workbench）
 
-[![Version](https://img.shields.io/badge/version-3.0.3-blue)](https://github.com/LSXH571/ssh-web-workbench)
+[![Version](https://img.shields.io/badge/version-1.0.0-blue)](https://github.com/LSXH571/ssh-web-workbench)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B-yellow)](https://www.python.org/)
 
