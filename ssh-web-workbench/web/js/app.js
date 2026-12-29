@@ -51,14 +51,44 @@ function toast(msg, type = '') {
 }
 
 async function api(url, options = {}) {
-  const resp = await fetch(url, options);
-  let data = null;
-  try { data = await resp.json(); } catch (_) { /* ignore */ }
-  if (!resp.ok) {
-    const msg = (data && (data.detail || data.message)) || `请求失败 (${resp.status})`;
-    throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+  // 默认 60 秒超时，防止后端或网络卡死时 fetch 无限挂起并越堆越多；传 timeoutMs: 0 可关闭
+  const { timeoutMs = 60000, signal: outerSignal, ...fetchOpts } = options || {};
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs) : null;
+  let onOuterAbort = null;
+  if (outerSignal) {
+    onOuterAbort = () => ctrl.abort();
+    if (outerSignal.aborted) ctrl.abort();
+    else outerSignal.addEventListener('abort', onOuterAbort, { once: true });
   }
-  return data;
+  try {
+    const resp = await fetch(url, { ...fetchOpts, signal: ctrl.signal });
+    let data = null;
+    try { data = await resp.json(); } catch (_) { /* ignore */ }
+    if (!resp.ok) {
+      const msg = (data && (data.detail || data.message)) || `请求失败 (${resp.status})`;
+      throw new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
+    }
+    return data;
+  } catch (err) {
+    if (ctrl.signal.aborted && timedOut) throw new Error('请求超时，远端响应较慢，请稍后重试');
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (outerSignal && onOuterAbort) outerSignal.removeEventListener('abort', onOuterAbort);
+  }
+}
+
+// 同名并发任务合并：上一次还没返回时直接复用同一个 Promise，绝不叠加请求
+const _inflightMap = new Map();
+function withInflight(key, taskFn) {
+  if (_inflightMap.has(key)) return _inflightMap.get(key);
+  const p = Promise.resolve().then(taskFn).finally(() => {
+    if (_inflightMap.get(key) === p) _inflightMap.delete(key);
+  });
+  _inflightMap.set(key, p);
+  return p;
 }
 
 function fmtBytes(n) {
@@ -409,6 +439,25 @@ function leaveWorkspace() {
   closeTerminalWs();
   if (state.eventsWs) { try { state.eventsWs.close(); } catch (_) {} state.eventsWs = null; }
   closeVnc();
+  // 停止所有训练页轮询，释放内嵌 WebUI iframe，避免断开后后台继续空转
+  try { trStopTimers(); } catch (_) {}
+  try { if (tr._batchAbort) tr._batchAbort.abort(); } catch (_) {}
+  ['installPoll', 'taskTimer', 'mpTimer'].forEach((k) => {
+    if (tr[k]) { clearInterval(tr[k]); tr[k] = null; }
+  });
+  try {
+    const f = $('trWebuiFrame');
+    if (f) { f.dataset.currentSrc = ''; f.src = 'about:blank'; f.classList.add('hidden'); }
+    $('trIframeEmpty').classList.remove('hidden');
+    tr.webuiDanlu = null;
+    tr.initialized = false;
+    tr._cardsSig = ''; tr._iconSig = ''; tr._outSig = ''; tr._jobsSig = '';
+    tr.outItems = []; tr.outSelected = new Set();
+    tr.downloadDirHandle = null; tr.downloadDirName = '';
+    tr.webuiPausedUrl = ''; tr._compRunning = false;
+    tr._healthFails = 0;
+    tr.jobs = []; tr.danlus = []; tr.overview = null;
+  } catch (_) {}
   state.desktopAutoTried = false;
   state.provisioning = false;
   state.userChoseDesk = false;
@@ -1551,8 +1600,12 @@ $('btnVncFull').onclick = () => {
 /* ============================================================
  * 操作日志
  * ============================================================ */
+let _eventsRetryTimer = null;
 function connectEvents() {
-  if (state.eventsWs) { try { state.eventsWs.close(); } catch (_) {} }
+  if (_eventsRetryTimer) { clearTimeout(_eventsRetryTimer); _eventsRetryTimer = null; }
+  if (state.eventsWs) {
+    try { state.eventsWs.onclose = null; state.eventsWs.close(); } catch (_) {}
+  }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws/events`);
   state.eventsWs = ws;
@@ -1560,18 +1613,28 @@ function connectEvents() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'init') {
-        // 进入工作台后展示：当前会话的全部日志 + 登录前后产生的全局日志（忽略更早的历史全局日志）
         const since = (state.sessionStart || 0) - 20000;
         state.logs = (msg.logs || []).filter((l) => (l.sid && l.sid === state.sid)
-          || (!l.sid && (!state.sessionStart || (l.ts_ms || 0) >= since)));
+          || (!l.sid && (!state.sessionStart || (l.ts_ms || 0) >= since))).slice(-2000);
         renderLogs();
       } else if (msg.type === 'log') {
+        if (msg.log && msg.log.action === undefined) return;
         state.logs.push(msg.log);
-        if (state.logs.length > 5000) state.logs.splice(0, state.logs.length - 5000);
-        appendLogRow(msg.log);
-        updateLogCount();
+        if (state.logs.length > 2000) state.logs.splice(0, state.logs.length - 2000);
+        queueLogRow(msg.log);
       }
     } catch (_) {}
+  };
+  ws.onclose = () => {
+    if (state.eventsWs === ws) {
+      state.eventsWs = null;
+      // 断开后延迟重连（若用户还在工作台），防止事件推送静默失联
+      if (_eventsRetryTimer) clearTimeout(_eventsRetryTimer);
+      _eventsRetryTimer = setTimeout(() => {
+        _eventsRetryTimer = null;
+        if (state.sid && !document.hidden) connectEvents();
+      }, 5000);
+    }
   };
 }
 
@@ -1614,23 +1677,46 @@ function buildLogRow(entry) {
   return row;
 }
 
+const LOG_DOM_MAX = 400;
+let _pendingLogRows = [];
+let _logFlushRaf = 0;
+
 function renderLogs() {
+  _pendingLogRows = [];
   const body = $('logBody');
   body.innerHTML = '';
   const frag = document.createDocumentFragment();
-  state.logs.filter(logMatches).forEach((e) => frag.appendChild(buildLogRow(e)));
+  const matched = state.logs.filter(logMatches);
+  matched.slice(-LOG_DOM_MAX).forEach((e) => frag.appendChild(buildLogRow(e)));
   body.appendChild(frag);
   body.scrollTop = body.scrollHeight;
   updateLogCount();
 }
 
-function appendLogRow(entry) {
-  if (!logMatches(entry)) return;
+function flushLogRows() {
+  _logFlushRaf = 0;
+  const batch = _pendingLogRows;
+  _pendingLogRows = [];
+  if (!batch.length) return;
+  if ($('logPanel').classList.contains('collapsed')) { updateLogCount(); return; }
+  const rows = [];
+  batch.forEach((e) => { if (logMatches(e)) rows.push(buildLogRow(e)); });
+  if (!rows.length) { updateLogCount(); return; }
   const body = $('logBody');
   const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
-  body.appendChild(buildLogRow(entry));
-  while (body.children.length > 800) body.removeChild(body.firstChild);
+  const frag = document.createDocumentFragment();
+  rows.forEach((r) => frag.appendChild(r));
+  body.appendChild(frag);
+  // 批量裁剪旧节点，每帧最多做一次布局读取与滚动写入
+  while (body.children.length > LOG_DOM_MAX) body.removeChild(body.firstChild);
   if (nearBottom) body.scrollTop = body.scrollHeight;
+  updateLogCount();
+}
+
+function queueLogRow(entry) {
+  _pendingLogRows.push(entry);
+  if (_pendingLogRows.length > 600) _pendingLogRows.splice(0, _pendingLogRows.length - 600);
+  if (!_logFlushRaf) _logFlushRaf = requestAnimationFrame(flushLogRows);
 }
 
 function updateLogCount() {
@@ -1639,11 +1725,17 @@ function updateLogCount() {
 }
 
 $('logFilter').onchange = () => { state.logFilter = $('logFilter').value; renderLogs(); };
-$('logSearch').oninput = () => { state.logSearch = $('logSearch').value.trim(); renderLogs(); };
+$('logSearch').oninput = () => {
+  state.logSearch = $('logSearch').value.trim();
+  if (_logSearchTimer) clearTimeout(_logSearchTimer);
+  _logSearchTimer = setTimeout(() => { _logSearchTimer = null; renderLogs(); }, 200);
+};
+let _logSearchTimer = null;
 $('btnLogCollapse').onclick = () => {
   const panel = $('logPanel');
   panel.classList.toggle('collapsed');
   $('btnLogCollapse').textContent = panel.classList.contains('collapsed') ? '▸' : '▾';
+  if (!panel.classList.contains('collapsed')) renderLogs();
   if (!panel.classList.contains('collapsed') && state.fitAddon) {
     setTimeout(() => { try { state.fitAddon.fit(); } catch (_) {} }, 220);
   }
@@ -1781,6 +1873,22 @@ const tr = {
   profile: {},
   iconScope: '',
   outDanlu: '',
+  outItems: [],
+  outSelected: new Set(),
+  _outSig: '',
+  _jobsSig: '',
+  autoRefreshComp: true,
+  _compNextAt: 0,
+  _compRunning: false,
+  _compRunningSince: 0,
+  _kaTimer: null,
+  _lastHealthCheck: 0,
+  _healthFails: 0,
+  downloadDirHandle: null,
+  downloadDirName: '',
+  webuiPausedUrl: '',
+  _batchRunning: false,
+  _batchAbort: null,
   hubTasks: [],
   mpCatalog: [],
   mpSelectedCat: 'krea2',
@@ -1839,7 +1947,7 @@ function renderTrIconScope() {
     b.type = 'button';
     b.textContent = label;
     b.className = tr.iconScope === id ? 'active' : '';
-    b.onclick = (e) => { e.stopPropagation(); tr.iconScope = id; renderTrIconScope(); renderTrIcons(); };
+    b.onclick = (e) => { e.stopPropagation(); tr.iconScope = id; tr._iconSig = ''; tr._cardsSig = ''; renderTrIconScope(); renderTrIcons(); };
     box.appendChild(b);
   };
   mk('', '全部');
@@ -1890,8 +1998,9 @@ async function trIconClick(ic) {
   }
   if (act === 'outputs') {
     tr.outDanlu = ic.danlu || '';
+    const wasInOutputs = tr.panel === 'outputs';
     switchTrPanel('outputs');
-    trLoadOutputs(true, tr.outDanlu);
+    if (wasInOutputs) trLoadOutputs(true, tr.outDanlu, { fresh: true });
     return;
   }
   if (['dataset', 'models', 'paths', 'logs'].includes(act)) {
@@ -1911,46 +2020,407 @@ async function trIconClick(ic) {
 }
 
 function switchTrPanel(name) {
+  const prev = tr.panel;
   tr.panel = name;
   document.querySelectorAll('.tr-panel').forEach((p) => p.classList.toggle('hidden', p.dataset.trPanel !== name));
+  const panelsWrap = document.querySelector('.tr-panels');
+  if (panelsWrap) panelsWrap.classList.toggle('webui-mode', name === 'webui');
   renderTrIcons();
+  // 切离内嵌界面时暂停 iframe 后台轮询与隧道连接（远端训练不受影响），切回时原地恢复
+  if (name !== 'webui') trPauseIframe();
+  else trResumeIframe();
   if (name === 'dataset') trLoadDatasets(true);
-  if (name === 'outputs') trLoadOutputs(true, tr.outDanlu);
+  if (name === 'outputs' && prev !== 'outputs') trLoadOutputs(true, tr.outDanlu, { fresh: true });
   if (name === 'models') trLoadModels(true);
   if (name === 'paths') trLoadPaths();
   if (name === 'logs') { trRefreshHubTasks().then(() => { trRenderLogFiles(); trPollLog(); }); }
-  if (name === 'train') { trLoadJobs(); }
+  if (name === 'train') { trLoadJobs(true); }
+  tr._compNextAt = Date.now() + 10000;
+}
+
+/* ---------------- 训练器界面上下 / 左右宽距拖拽调节（默认为原来样式） ---------------- */
+const TR_LAYOUT_KEY = 'ssh_wb_tr_layout_v1';
+const trLayout = { sideW: null, topH: null, sideCollapsed: false, topCollapsed: false };
+
+function trLoadLayout() {
+  try {
+    const raw = localStorage.getItem(TR_LAYOUT_KEY);
+    if (!raw) return;
+    const d = JSON.parse(raw);
+    if (d && typeof d === 'object') {
+      if (typeof d.sideW === 'number' && isFinite(d.sideW) && d.sideW >= 100) trLayout.sideW = Math.round(d.sideW);
+      if (typeof d.topH === 'number' && isFinite(d.topH) && d.topH >= 0) trLayout.topH = Math.round(d.topH);
+      trLayout.sideCollapsed = !!d.sideCollapsed;
+      trLayout.topCollapsed = !!d.topCollapsed;
+    }
+  } catch (_) { /* localStorage 不可用时仅本次会话生效 */ }
+}
+
+function trSaveLayout() {
+  try { localStorage.setItem(TR_LAYOUT_KEY, JSON.stringify(trLayout)); } catch (_) {}
+}
+
+function trClampNums() {
+  const rootEl = document.querySelector('.tr-root');
+  const bodyEl = $('trBody');
+  if (rootEl && typeof trLayout.topH === 'number' && !trLayout.topCollapsed) {
+    const maxTop = Math.max(80, Math.round(rootEl.getBoundingClientRect().height * 0.75));
+    if (trLayout.topH > maxTop) trLayout.topH = maxTop;
+  }
+  if (bodyEl && typeof trLayout.sideW === 'number' && !trLayout.sideCollapsed) {
+    const maxSide = Math.max(200, Math.min(720, Math.round(bodyEl.getBoundingClientRect().width * 0.6)));
+    if (trLayout.sideW > maxSide) trLayout.sideW = maxSide;
+  }
+}
+
+function trApplyLayout(save = true) {
+  trClampNums();
+  const zone = $('trTopZone');
+  const desk = $('trIconDesk');
+  const bodyEl = $('trBody');
+  if (zone) {
+    const fixedTop = trLayout.topCollapsed || typeof trLayout.topH === 'number';
+    zone.classList.toggle('tr-top-fixed', fixedTop);
+    zone.classList.toggle('tr-top-collapsed', !!trLayout.topCollapsed || trLayout.topH === 0);
+    if (trLayout.topCollapsed) zone.style.height = '0px';
+    else if (typeof trLayout.topH === 'number') zone.style.height = trLayout.topH + 'px';
+    else zone.style.height = '';
+  }
+  if (desk && bodyEl) {
+    bodyEl.classList.toggle('tr-side-collapsed', !!trLayout.sideCollapsed);
+    if (trLayout.sideCollapsed) desk.style.width = '0px';
+    else if (typeof trLayout.sideW === 'number') desk.style.width = trLayout.sideW + 'px';
+    else desk.style.width = '';
+  }
+  const topColBtn = $('trTopCollapseBtn');
+  if (topColBtn) {
+    const collapsed = trLayout.topCollapsed || trLayout.topH === 0;
+    topColBtn.textContent = collapsed ? '展开上方' : '收起上方';
+  }
+  const sideBtn = $('trSideToggleBtn');
+  if (sideBtn) {
+    sideBtn.textContent = trLayout.sideCollapsed ? '›' : '‹';
+    sideBtn.title = trLayout.sideCollapsed ? '展开左侧图标栏' : '收起左侧图标栏';
+  }
+  if (save) trSaveLayout();
+}
+
+function trResetLayout() {
+  trLayout.sideW = null;
+  trLayout.topH = null;
+  trLayout.sideCollapsed = false;
+  trLayout.topCollapsed = false;
+  trApplyLayout(true);
+}
+
+function trInitLayoutSplitters() {
+  const topSplit = $('trTopSplit');
+  const sideSplit = $('trSideSplit');
+  const zone = $('trTopZone');
+  const desk = $('trIconDesk');
+  const bodyEl = $('trBody');
+  const rootEl = document.querySelector('.tr-root');
+  if (!topSplit || !sideSplit || !zone || !desk || !bodyEl || !rootEl) return;
+
+  trLoadLayout();
+  trApplyLayout(false);
+
+  // 通用 Pointer 拖拽封装（setPointerCapture + 禁用 iframe 指针事件，避免经过内嵌 WebUI 时丢鼠标事件）
+  function bindDrag(el, modeClass, onStart, onMove) {
+    let active = false;
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      e.preventDefault();
+      active = true;
+      const st = onStart(e);
+      document.body.classList.add('tr-resizing-' + modeClass);
+      try { el.setPointerCapture(e.pointerId); } catch (_) {}
+      const move = (ev) => { if (active) onMove(ev, st); };
+      const up = (ev) => {
+        if (!active) return;
+        active = false;
+        document.body.classList.remove('tr-resizing-' + modeClass);
+        try { el.releasePointerCapture(e.pointerId); } catch (_) {}
+        el.removeEventListener('pointermove', move);
+        el.removeEventListener('pointerup', up);
+        el.removeEventListener('pointercancel', up);
+        trSaveLayout();
+      };
+      el.addEventListener('pointermove', move);
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+    });
+  }
+
+  bindDrag(topSplit, 'h',
+    (e) => ({ startY: e.clientY, startH: zone.getBoundingClientRect().height }),
+    (ev, st) => {
+      const maxTop = Math.max(80, Math.round(rootEl.getBoundingClientRect().height * 0.75));
+      const raw = st.startH + (ev.clientY - st.startY);
+      if (raw < 32) { trLayout.topCollapsed = true; trLayout.topH = 0; }
+      else { trLayout.topCollapsed = false; trLayout.topH = Math.round(Math.max(44, Math.min(maxTop, raw))); }
+      trApplyLayout(false);
+    });
+
+  let lastExpandedSideW = null;
+
+  bindDrag(sideSplit, 'v',
+    (e) => ({ startX: e.clientX, startW: trLayout.sideCollapsed ? 0 : desk.getBoundingClientRect().width }),
+    (ev, st) => {
+      const maxSide = Math.max(200, Math.min(720, Math.round(bodyEl.getBoundingClientRect().width * 0.6)));
+      const raw = st.startW + (ev.clientX - st.startX);
+      if (raw < 64) {
+        if (!trLayout.sideCollapsed) lastExpandedSideW = Math.round(st.startW || desk.getBoundingClientRect().width) || null;
+        trLayout.sideCollapsed = true;
+      } else {
+        trLayout.sideCollapsed = false;
+        trLayout.sideW = Math.round(Math.max(120, Math.min(maxSide, raw)));
+      }
+      trApplyLayout(false);
+    });
+
+  topSplit.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button')) return;
+    trLayout.topH = null; trLayout.topCollapsed = false;
+    trApplyLayout(true);
+  });
+  sideSplit.addEventListener('dblclick', (e) => {
+    if (e.target.closest('button')) return;
+    trLayout.sideW = null; trLayout.sideCollapsed = false;
+    trApplyLayout(true);
+  });
+
+  // 键盘方向键微调（可访问性）
+  topSplit.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    const cur = trLayout.topCollapsed ? 0 : zone.getBoundingClientRect().height;
+    const next = cur + (e.key === 'ArrowDown' ? 20 : -20);
+    if (next < 32) { trLayout.topCollapsed = true; trLayout.topH = 0; }
+    else { trLayout.topCollapsed = false; trLayout.topH = Math.round(next); }
+    trApplyLayout(true);
+  });
+  sideSplit.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const cur = trLayout.sideCollapsed ? 0 : desk.getBoundingClientRect().width;
+    const next = cur + (e.key === 'ArrowRight' ? 20 : -20);
+    if (next < 64) trLayout.sideCollapsed = true;
+    else { trLayout.sideCollapsed = false; trLayout.sideW = Math.round(Math.max(120, next)); }
+    trApplyLayout(true);
+  });
+
+  const sideToggle = $('trSideToggleBtn');
+  if (sideToggle) sideToggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const wasCollapsed = trLayout.sideCollapsed;
+    trLayout.sideCollapsed = !trLayout.sideCollapsed;
+    if (wasCollapsed) {
+      trLayout.sideW = (typeof lastExpandedSideW === 'number' && lastExpandedSideW >= 120) ? lastExpandedSideW : null;
+    } else {
+      lastExpandedSideW = Math.round(desk.getBoundingClientRect().width) || trLayout.sideW;
+    }
+    trApplyLayout(true);
+  });
+
+  const topToggle = $('trTopCollapseBtn');
+  if (topToggle) topToggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const nowCollapsed = trLayout.topCollapsed || trLayout.topH === 0;
+    if (nowCollapsed) { trLayout.topCollapsed = false; trLayout.topH = null; }
+    else { trLayout.topCollapsed = true; trLayout.topH = 0; }
+    trApplyLayout(true);
+  });
+
+  const resetBtn = $('trLayoutResetBtn');
+  if (resetBtn) resetBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    trResetLayout();
+  });
+
+  let rsTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(rsTimer);
+    rsTimer = setTimeout(() => trApplyLayout(true), 120);
+  });
+}
+
+trInitLayoutSplitters();
+
+function trPauseIframe() {
+  try {
+    const f = $('trWebuiFrame');
+    if (!f) return;
+    const cur = (tr.webuiDanlu && tr.webuiDanlu.url) || f.dataset.currentSrc || '';
+    if (cur && cur !== 'about:blank') {
+      tr.webuiPausedUrl = cur;
+      f.dataset.currentSrc = '';
+      f.src = 'about:blank';
+      f.classList.add('hidden');
+      $('trIframeEmpty').classList.remove('hidden');
+      const p = $('trIframeEmpty').querySelector('p');
+      if (p) p.textContent = '已暂停内嵌界面在后台的网络轮询（远端训练任务不受影响），切回本面板自动恢复';
+      const hint = $('trWebuiHint');
+      if (hint) hint.textContent = '内嵌界面已挂起省电/省隧道模式 · 切回「丹炉 WebUI 启动器」自动恢复';
+    }
+  } catch (_) {}
+}
+
+function trResumeIframe() {
+  try {
+    if (!tr.webuiPausedUrl || !state.sid) return;
+    const url = tr.webuiPausedUrl;
+    tr.webuiPausedUrl = '';
+    const danlu = (tr.webuiDanlu && tr.webuiDanlu.danlu) || '';
+    trShowIframe(danlu, url);
+  } catch (_) {}
 }
 
 function trOnViewSwitch(name) {
   if (name === 'trainer') {
     if (!state.sid) return;
     if (!tr.initialized) initTrainer();
-    trRefreshOverview();
-    trLoadJobs();
+    if (tr.panel === 'webui') trResumeIframe();
+    trRefreshOverview(true);
+    trLoadJobs(true);
     trStartTimers();
   } else {
+    trPauseIframe();
     trStopTimers();
   }
 }
 
+/* 10 秒原地自动刷新当前组件（不退出、不跳页、不重登 SSH） + 防卡死守护 */
+async function refreshCurrentComponent(isAuto = false) {
+  if (!state.sid) return;
+  if (tr._compRunning) return;
+  tr._compRunning = true;
+  tr._compRunningSince = Date.now();
+  tr._compNextAt = Date.now() + 10000;
+  const hint = $('trCompRefreshHint');
+  try {
+    const tasks = [
+      trRefreshOverview(true).catch(() => {}),
+      trLoadJobs(true).catch(() => {}),
+      trRefreshHubTasks().catch(() => {}),
+    ];
+    if (!isAuto || tr.autoRefreshComp) {
+      if (tr.panel === 'outputs') {
+        tasks.push(trLoadOutputs(false, tr.outDanlu, { auto: isAuto, fresh: !isAuto }).catch(() => {}));
+      } else if (tr.panel === 'dataset') {
+        const panelEl = document.querySelector('[data-tr-panel="dataset"]');
+        const ae = document.activeElement;
+        const editing = panelEl && ae && panelEl.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName);
+        if (!editing) tasks.push(trLoadDatasets(false, false).catch(() => {}));
+      } else if (tr.panel === 'models') {
+        tasks.push(trLoadModels(false).catch(() => {}));
+      } else if (tr.panel === 'logs') {
+        if (!($('trLogAuto') && $('trLogAuto').checked)) tasks.push(trPollLog().catch(() => {}));
+      }
+      // webui：只刷新状态卡片与任务列表，绝不每 10 秒重载 iframe（否则表单参数会被清空）
+      // paths：不重载输入框，避免打断用户编辑
+    }
+    await Promise.allSettled(tasks);
+    tr._compFails = 0;
+    if (hint) {
+      hint.className = 'tr-ka-status ok';
+      hint.textContent = `已原地刷新 ${new Date().toLocaleTimeString()} · 连接保持正常`;
+    }
+  } catch (_) {
+    tr._compFails = (tr._compFails || 0) + 1;
+  } finally {
+    tr._compRunning = false;
+    tr._compRunningSince = 0;
+  }
+}
+
+function selfHealCurrentComponent(manual = true) {
+  // 只清理纯查询类请求的 in-flight 缓存；绝不清理 POST 安装/训练任务，避免重复提交
+  ['tr-overview', 'tr-jobs', 'hub-tasks', 'local-health'].forEach((k) => _inflightMap.delete(k));
+  for (const k of Array.from(_inflightMap.keys())) {
+    if (k.startsWith('tr-outputs')) _inflightMap.delete(k);
+  }
+  tr._compRunning = false;
+  tr._outSig = '';
+  try {
+    if (state.eventsWs && state.eventsWs.readyState !== WebSocket.OPEN) {
+      connectEvents();
+    } else if (!state.eventsWs && state.sid) {
+      connectEvents();
+    }
+    if (tr.panel === 'train') { tr._jobsSig = ''; renderTrJobs(); }
+  } catch (_) {}
+  const hint = $('trCompRefreshHint');
+  if (hint) { hint.className = 'tr-ka-status warn'; hint.textContent = '已原地重置组件，正在拉取最新状态…'; }
+  refreshCurrentComponent(false);
+  if (manual) toast('已原地重置当前组件（未退出页面，SSH 连接保持不变）', 'ok');
+}
+
 function trStartTimers() {
   trStopTimers();
-  let tick = 0;
-  tr.pollTimer = setInterval(() => {
-    if (state.sid) {
-      trLoadJobs(true); trRefreshOverview(true);
-      if (++tick % 2 === 0) trRefreshHubTasks();
+  tr._stopped = false;
+  tr._compNextAt = Date.now() + 8000;
+  // 主刷新循环：严格串行（上一轮完成才排下一轮），10 秒一刷新
+  const schedulePoll = (delay) => {
+    if (tr._stopped) return;
+    tr.pollTimer = setTimeout(async () => {
+      tr.pollTimer = null;
+      if (!state.sid || tr._stopped) return;
+      await refreshCurrentComponent(true);
+      schedulePoll(Math.max(1000, (tr._compNextAt || (Date.now() + 10000)) - Date.now()));
+    }, delay);
+  };
+  schedulePoll(8000);
+  // 1 秒轻量心跳：倒计时显示 + 防卡死看门狗（纯本地 /api/health 探测，不占 SSH 通道）
+  tr._kaTimer = setInterval(() => {
+    if (!state.sid || tr._stopped) return;
+    if (tr._compRunning && tr._compRunningSince && Date.now() - tr._compRunningSince > 40000) {
+      selfHealCurrentComponent(false);
     }
-  }, 6000);
-  tr.logTimer = setInterval(() => {
-    if (!state.sid) return;
-    if (tr.panel === 'logs' && $('trLogAuto').checked && tr.logPath) trPollLog();
-  }, 2500);
+    const hint = $('trCompRefreshHint');
+    if (hint && !tr._compRunning && (tr._healthFails || 0) < 2) {
+      const sec = Math.max(0, Math.ceil((tr._compNextAt - Date.now()) / 1000));
+      hint.className = 'tr-ka-status';
+      hint.textContent = tr.autoRefreshComp ? `${sec}s 后原地刷新当前组件` : `组件自动刷新已关（总览仍每 10s 更新）`;
+    }
+    if (Date.now() - (tr._lastHealthCheck || 0) > 15000) {
+      tr._lastHealthCheck = Date.now();
+      withInflight('local-health', () => api('/api/health', { timeoutMs: 4500, cache: 'no-store' }))
+        .then(() => { tr._healthFails = 0; })
+        .catch(() => {
+          tr._healthFails = (tr._healthFails || 0) + 1;
+          if (tr._healthFails >= 2) {
+            if (hint) { hint.className = 'tr-ka-status warn'; hint.textContent = '检测到本地服务响应缓慢，正在原地自愈…'; }
+            selfHealCurrentComponent(false);
+          }
+        });
+    }
+  }, 1000);
+  const scheduleLog = () => {
+    if (tr._stopped) return;
+    tr.logTimer = setTimeout(() => {
+      tr.logTimer = null;
+      if (!state.sid || tr._stopped) return;
+      if (!document.hidden && tr.panel === 'logs' && $('trLogAuto').checked && tr.logPath) trPollLog();
+      scheduleLog();
+    }, document.hidden ? 12000 : 3000);
+  };
+  scheduleLog();
 }
+
 function trStopTimers() {
-  if (tr.pollTimer) { clearInterval(tr.pollTimer); tr.pollTimer = null; }
-  if (tr.logTimer) { clearInterval(tr.logTimer); tr.logTimer = null; }
+  tr._stopped = true;
+  if (tr.pollTimer) { clearTimeout(tr.pollTimer); tr.pollTimer = null; }
+  if (tr.logTimer) { clearTimeout(tr.logTimer); tr.logTimer = null; }
+  if (tr._kaTimer) { clearInterval(tr._kaTimer); tr._kaTimer = null; }
+}
+if (!window.__trVisBound) {
+  window.__trVisBound = true;
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.sid && $('view-trainer').classList.contains('active')) {
+      refreshCurrentComponent(true);
+    }
+  });
 }
 
 async function initTrainer() {
@@ -1973,24 +2443,31 @@ function trSetBadge(el, text, cls) {
   el.className = 'tr-badge' + (cls ? ' ' + cls : '');
 }
 
-async function trRefreshOverview(silent = false) {
+function trRefreshOverview(silent = false) {
+  return withInflight('tr-overview', () => trRefreshOverviewInner(silent));
+}
+
+async function trRefreshOverviewInner(silent = false) {
   if (!state.sid) return;
   try {
-    const d = await trApi('/overview?log=0');
+    const d = await trApi('/overview?log=0' + (silent ? '' : '&fresh=1'), { timeoutMs: 25000 });
     tr.overview = d;
-    if (Array.isArray(d.danlus)) tr.danlus = d.danlus;
+    if (Array.isArray(d.danlus)) tr.danlus = d.danlus.filter((x) => x && x.id !== 't8anima');
 
-    // 动态渲染顶部丹炉状态卡片
+    // 仅在数据发生变化时重建卡片 DOM，避免每 8 秒销毁重建导致用户点击丢失或按钮抖动
+    const cardsSig = JSON.stringify((tr.danlus || []).map((x) => [
+      x.id, x.name, x.installed, x.running, x.engine_ready, x.port, x.model_files, x.dir, tr.iconScope,
+    ]));
     const box = $('trDanluCards');
-    box.innerHTML = '';
+    if (tr._cardsSig !== cardsSig) {
+      tr._cardsSig = cardsSig;
+      box.innerHTML = '';
     (tr.danlus || []).forEach((item) => {
       const card = document.createElement('div');
       card.className = 'tr-danlu-card' + (tr.iconScope === item.id ? ' selected' : '');
       const stText = !item.installed ? '未安装' : (item.running ? (item.engine_ready || item.kind !== 'akiba' ? '运行中' : 'UI运行中') : '已安装 · 未运行');
       const stCls = !item.installed ? 'warn' : (item.running ? 'ok' : '');
-      const subText = item.kind === 'akiba'
-        ? `Anima · 端口 ${item.port}`
-        : (item.kind === 'aitoolkit' ? `MOSS / Krea2 · 端口 ${item.port}` : `${item.ui_type || 'Web'} · 端口 ${item.port}`);
+      const subText = item.kind === 'akiba' ? `Anima · 端口 ${item.port}` : (item.kind === 'aitoolkit' ? `MOSS / Krea2 · 端口 ${item.port}` : `${item.ui_type || 'Web'} · 端口 ${item.port}`);
       card.innerHTML = `<div class="tr-dc-head"><span class="tr-dc-logo">${svgIcon(item.kind === 'akiba' ? 'sparkles' : (item.kind === 'aitoolkit' ? 'flask' : 'monitor'))}</span><b>${escapeHtml(item.name)}</b><span class="tr-badge ${stCls}">${stText}</span></div>
         <div class="tr-dc-sub">${escapeHtml(subText)} · 底模权重 ${item.model_files || 0}</div>
         <div class="tr-dc-dir" title="${escapeHtml(item.dir)}">${escapeHtml(item.dir)}</div>
@@ -2004,7 +2481,7 @@ async function trRefreshOverview(silent = false) {
       card.onclick = (e) => {
         if (e.target.closest('button')) return;
         tr.iconScope = (tr.iconScope === item.id ? '' : item.id);
-        renderTrIconScope(); renderTrIcons(); trRefreshOverview(true);
+        renderTrIconScope(); renderTrIcons(); tr._cardsSig = ''; trRefreshOverview(true);
       };
       card.querySelector('[data-b="open"]').onclick = (e) => { e.stopPropagation(); trStartAndOpenUi(item.id, true); };
       card.querySelector('[data-b="embed"]').onclick = (e) => { e.stopPropagation(); trStartAndOpenUi(item.id, true); };
@@ -2021,25 +2498,36 @@ async function trRefreshOverview(silent = false) {
       card.querySelector('[data-b="pull"]').onclick = (e) => { e.stopPropagation(); pullDanluByCard(item); };
       box.appendChild(card);
     });
+    }
 
-    // WebUI 下拉列表同步
+    // 下拉列表仅在选项变化且用户未点开下拉时更新，避免鼠标正要选就被重绘打断
     const ws = $('trWebuiSelect');
     if (ws) {
       const curWs = ws.value;
-      ws.innerHTML = (tr.danlus || []).map((x) => `<option value="${escapeHtml(x.id)}">${escapeHtml(x.name)}（端口 ${x.port}）</option>`).join('');
-      if ((tr.danlus || []).some((x) => x.id === curWs)) ws.value = curWs;
+      const html = (tr.danlus || []).map((x) => `<option value="${escapeHtml(x.id)}">${escapeHtml(x.name)}（端口 ${x.port}）</option>`).join('');
+      if (ws.dataset.optsSig !== html && document.activeElement !== ws) {
+        ws.dataset.optsSig = html;
+        ws.innerHTML = html;
+        if ((tr.danlus || []).some((x) => x.id === curWs)) ws.value = curWs;
+      }
     }
-
-    // 底模上传目标丹炉下拉同步
     const mu = $('trModelUploadDanlu');
     if (mu) {
       const curMu = mu.value;
-      mu.innerHTML = (tr.danlus || []).map((x) => `<option value="${escapeHtml(x.id)}">${escapeHtml(x.name)}</option>`).join('');
-      if ((tr.danlus || []).some((x) => x.id === curMu)) mu.value = curMu;
+      const html = (tr.danlus || []).map((x) => `<option value="${escapeHtml(x.id)}">${escapeHtml(x.name)}</option>`).join('');
+      if (mu.dataset.optsSig !== html && document.activeElement !== mu) {
+        mu.dataset.optsSig = html;
+        mu.innerHTML = html;
+        if ((tr.danlus || []).some((x) => x.id === curMu)) mu.value = curMu;
+      }
     }
 
-    renderTrIconScope();
-    renderTrIcons();
+    const iconSig = JSON.stringify([(tr.danlus || []).map((d) => [d.id, d.name, (d.shortcuts || []).length]), tr.iconScope, tr.panel]);
+    if (tr._iconSig !== iconSig) {
+      tr._iconSig = iconSig;
+      renderTrIconScope();
+      renderTrIcons();
+    }
 
     // GPU & 磁盘 & 机器信息
     const gpus = d.gpus || [];
@@ -2065,7 +2553,7 @@ async function trRefreshOverview(silent = false) {
 async function pullDanluByCard(item) {
   try {
     let r;
-    if (item.id === 'aitoolkit' || item.id === 'akiba') {
+    if (item.source === 'builtin' || item.id === 'aitoolkit' || item.id === 'akiba') {
       r = await hubPost('/danlus/pull-builtin', { target: item.id, install_deps: true, start_ui: true });
     } else if (item.repo_url || item.clone_url) {
       r = await hubPost('/danlus/custom-git', {
@@ -2111,6 +2599,9 @@ async function trStartAndOpenUi(danlu, embed) {
 
 function trShowIframe(danlu, url) {
   tr.webuiDanlu = { danlu, url };
+  tr.webuiPausedUrl = '';
+  const emptyP = $('trIframeEmpty') && $('trIframeEmpty').querySelector('p');
+  if (emptyP) emptyP.textContent = '请选择上方要显示的丹炉界面（如果 UI 尚未启动，点击后会自动启动并打开）';
   $('trIframeEmpty').classList.add('hidden');
   const f = $('trWebuiFrame');
   f.classList.remove('hidden');
@@ -2170,9 +2661,11 @@ function trApplyPreset(kind, clearMsg = true) {
   const bannerMap = {
     aninma: '', anima: `<b>秋叶训练器（lora-scripts-next）· Anima LoRA</b><br>底模：<code>${escapeHtml(p.base_model)}</code><br>VAE：<code>${escapeHtml(p.vae_path)}</code> · Qwen3：<code>${escapeHtml(p.te_path)}</code><br>训练环境：Kohya 独立 venv（已就绪），推荐分辨率 1024、AdamW8bit、bf16`,
     moss: `<b>AI Toolkit 丹炉 · MOSS-Image LoRA</b><br>底模目录：<code>${escapeHtml(p.base_model)}</code><br>文本编码器：<code>${escapeHtml(p.te_path)}</code><br>特性：开启缓存文本特征并卸载文本编码器（unload_text_encoder），32GB 显存轻松训练`,
-    krea2: `<b>AI Toolkit 丹炉 · Krea2 LoRA</b><br>底模：<code>${escapeHtml(p.base_model)}</code><br>文本编码器：<code>${escapeHtml(p.te_path)}</code> · VAE：<code>${escapeHtml(p.vae_path)}</code>`,
+    krea2: `<b>AI Toolkit 丹炉 · Krea2 LoRA</b><br>底模：<code>${escapeHtml(p.base_model)}</code><br>文本编码器：<code>${escapeHtml(p.te_path)}</code> · VAE：<code>${escapeHtml(p.vae_path)}</code><br>若在内嵌 AI Toolkit 里遇到 <code>403 Cannot access gated repo ... krea/Krea-2-Raw</code>，点下方按钮开启「本地优先 + 自动换源」：先查本地权重直接读，本地没有自动从 ModelScope 下载。<div class="tr-inline" style="margin-top:8px"><button type="button" class="tool-btn small primary" id="krea2FixInlineBtn">修复 Krea2 403（绑定本地底模）</button></div>`,
   };
   $('trPresetBanner').innerHTML = bannerMap[kind] || '';
+  const kfb = $('krea2FixInlineBtn');
+  if (kfb) kfb.onclick = () => trFixKrea2();
   if (clearMsg) $('trFormMsg').textContent = `已载入「${p.label}」默认参数，可直接点开始训练`;
 }
 
@@ -2254,7 +2747,37 @@ function bindTrainerEvents() {
   $('trDsRefresh').onclick = () => trLoadDatasets(true, true);
   $('trDsWriteCaption').onclick = trDsBatchCaption;
 
-  $('trOutRefresh').onclick = () => trLoadOutputs(true);
+  $('trOutRefresh').onclick = () => trLoadOutputs(true, tr.outDanlu, { fresh: true });
+  if ($('trAutoRefreshComp')) $('trAutoRefreshComp').onchange = (e) => {
+    tr.autoRefreshComp = e.target.checked;
+    tr._compNextAt = Date.now() + 10000;
+  };
+  if ($('trBtnCompRefreshNow')) $('trBtnCompRefreshNow').onclick = () => refreshCurrentComponent(false);
+  if ($('trBtnSelfHeal')) $('trBtnSelfHeal').onclick = () => selfHealCurrentComponent(true);
+  ['trOutSelectAll', 'trOutSelectAllHead'].forEach((id) => {
+    if (!$(id)) return;
+    $(id).onchange = (e) => {
+      const check = e.target.checked;
+      tr.outSelected.clear();
+      if (check) tr.outItems.forEach((it) => tr.outSelected.add(it.path));
+      document.querySelectorAll('#trOutBody .tr-out-check').forEach((cb) => { cb.checked = check; });
+      trUpdateOutSelUI();
+    };
+  });
+  if ($('trOutPickDir')) $('trOutPickDir').onclick = () => trPickDownloadDir();
+  if ($('trOutClearDir')) $('trOutClearDir').onclick = () => {
+    tr.downloadDirHandle = null; tr.downloadDirName = '';
+    trUpdateDirUI();
+    toast('已清除指定文件夹，之后下载时会询问保存位置');
+  };
+  if ($('trOutDlBatchDir')) $('trOutDlBatchDir').onclick = () => trDownloadBatchByMode('dir');
+  if ($('trOutBrowserBatch')) $('trOutBrowserBatch').onclick = () => trDownloadBatchByMode('browser');
+  if ($('trOutZipBatch')) $('trOutZipBatch').onclick = () => trZipDownloadSelected();
+  if ($('trBatchDlCancel')) $('trBatchDlCancel').onclick = () => {
+    if (tr._batchAbort) tr._batchAbort.abort();
+  };
+  trUpdateDirUI();
+  trUpdateOutSelUI();
   $('trModelsRefresh').onclick = () => trLoadModels(true);
   $('trModelUploadBtn').onclick = trUploadBaseModels;
 
@@ -2269,6 +2792,7 @@ function bindTrainerEvents() {
   $('trBtnBuiltinPull').onclick = () => { switchTrPanel('install'); toast('选择要拉取的丹炉，或点击顶部每张丹炉卡片上的「拉取」'); };
   $('trBtnPullModel').onclick = () => openModelPullModal('');
   $('trModelsPullBtn').onclick = () => openModelPullModal('');
+  $('trKrea2FixBtn').onclick = () => trFixKrea2();
 }
 
 function collectTrainPayload() {
@@ -2321,11 +2845,56 @@ async function trStartTraining() {
   }
 }
 
+async function trFixKrea2() {
+  const msgEl = $('trKrea2FixMsg');
+  const setMsg = (t) => { if (msgEl) msgEl.textContent = t; };
+  setMsg('正在扫描远端本地 Krea2 权重并检查 AI Toolkit 数据库...');
+  if ($('trFormMsg')) $('trFormMsg').textContent = '正在修复 Krea2 403（绑定本地底模）...';
+  try {
+    const res = await trPost('/krea2/fix', {});
+    setMsg(res.message || '');
+    if (res.has_local_weight && res.ok !== false) {
+      const n = res.fixed_count || 0;
+      toast(n > 0 ? `已修复 ${n} 个 Krea2 任务的底模路径，请刷新内嵌 AI Toolkit 页面后重新运行任务` : '本地 Krea2 底模已绑定到当前预设（数据库中无待改任务）', 'ok');
+      if ($('trFormMsg')) $('trFormMsg').textContent = `Krea2 本地底模：${res.base_model || ''}`;
+      try {
+        const pr = await trApi('/presets');
+        tr.presets = pr.presets || tr.presets;
+        if (tr.presetKind === 'krea2' && !document.querySelector('input:focus, textarea:focus')) trApplyPreset('krea2', false);
+      } catch (_) {}
+      trLoadModels(false);
+    } else if (!res.has_local_weight) {
+      const pull = confirm(
+        (res.message || '远端未找到本地 Krea2-Raw 权重。') +
+        '\n\n推荐直接走国内 ModelScope 免授权源下载 Krea2 底模三件套（约 34.5GB），下载完成后会自动把 AI Toolkit 中的受限仓库任务改绑到本地路径。\n\n现在立即开始下载吗？'
+      );
+      if (pull) {
+        try {
+          const r = await hubPost('/models/pull', { catalog_id: 'krea2', danlu_id: 'aitoolkit', mode: 'auto' });
+          toast('Krea2 底模下载已启动（完成后自动修复 403 任务配置）', 'ok');
+          if (r.task_id) openTaskModal(r.task_id);
+        } catch (e) { toast('启动底模下载失败：' + e.message, 'err'); }
+      }
+    } else {
+      toast(res.message || '修复未生效，请查看底模管理页提示', 'warn');
+    }
+    return res;
+  } catch (e) {
+    setMsg('修复请求失败：' + e.message);
+    toast('修复失败：' + e.message, 'err');
+    throw e;
+  }
+}
+
 /* ---------------- 训练任务与日志 ---------------- */
-async function trLoadJobs(quiet = true) {
+function trLoadJobs(quiet = true) {
+  return withInflight('tr-jobs', () => trLoadJobsInner(quiet));
+}
+
+async function trLoadJobsInner(quiet = true) {
   if (!state.sid) return;
   try {
-    const r = await trApi('/train/jobs');
+    const r = await trApi('/train/jobs', { timeoutMs: 25000 });
     tr.jobs = r.items || [];
     renderTrJobs();
   } catch (e) {
@@ -2344,6 +2913,10 @@ function trStatusBadge(st) {
 
 function renderTrJobs() {
   const box = $('trJobList');
+  if (!box) return;
+  const sig = JSON.stringify(tr.jobs.slice(0, 12).map((j) => [j.job_id, j.status, j.progress, j.step, j.loss, j.output_dir]));
+  if (sig === tr._jobsSig) return;
+  tr._jobsSig = sig;
   if (!tr.jobs.length) {
     box.innerHTML = '<div class="muted small">还没有训练任务 —— 选好预设点「开始训练」即可在对面机器开跑</div>';
     $('trRunningBar').classList.add('hidden');
@@ -2366,7 +2939,7 @@ function renderTrJobs() {
         <button class="tool-btn small danger" data-act="stop" ${j.status === 'running' ? '' : 'disabled'}>停止任务</button>
       </div>`;
     el.querySelector('[data-act="log"]').onclick = () => { tr.logPath = j.log_path; switchTrPanel('logs'); };
-    el.querySelector('[data-act="out"]').onclick = () => { switchTrPanel('outputs'); trLoadOutputs(true); };
+    el.querySelector('[data-act="out"]').onclick = () => { switchTrPanel('outputs'); };
     el.querySelector('[data-act="stop"]').onclick = async () => {
       if (!confirm(`确定停止训练任务「${j.name}」吗？`)) return;
       try { await trPost('/train/stop', { job_id: j.job_id }); toast('已发送停止命令'); trLoadJobs(); } catch (e) { toast(e.message, 'err'); }
@@ -2416,18 +2989,26 @@ function trRenderLogFiles() {
   if (!tr.logPath && tr.jobs.length) tr.logPath = tr.jobs[0].log_path;
 }
 
-async function trRefreshHubTasks() {
+function trRefreshHubTasks() {
+  return withInflight('hub-tasks', () => trRefreshHubTasksInner());
+}
+
+async function trRefreshHubTasksInner() {
   if (!state.sid) return;
   try {
-    const r = await hubApi('/tasks');
+    const r = await hubApi('/tasks', { timeoutMs: 20000 });
     tr.hubTasks = r.items || [];
   } catch (_) {}
 }
 
-async function trPollLog() {
+function trPollLog() {
+  return withInflight('tr-poll-log', () => trPollLogInner());
+}
+
+async function trPollLogInner() {
   if (!tr.logPath || !state.sid) return;
   try {
-    const r = await trApi(`/train/log?path=${enc(tr.logPath)}&lines=220`);
+    const r = await trApi(`/train/log?path=${enc(tr.logPath)}&lines=220`, { timeoutMs: 20000 });
     $('trLogCurrent').textContent = tr.logPath;
     const pre = $('trLogPre');
     const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 120;
@@ -2494,7 +3075,7 @@ async function trDsSyncDanluNow() {
   try {
     const r = await trPost('/datasets/sync-danlu', {});
     trDsRenderDanluVis(r.danlu);
-    toast(r.ok ? '目录映射同步成功：两个丹炉内部已指向共享训练集目录' : '部分丹炉未同步成功（请确认其 WebUI 正在运行）', r.ok ? 'ok' : 'err');
+    toast(r.ok ? '目录映射同步成功：各丹炉内部已指向共享训练集目录' : '部分丹炉未同步成功（请确认其 WebUI 正在运行）', r.ok ? 'ok' : 'err');
     trLoadDatasets(false, false);
   } catch (e) {
     toast('同步失败：' + e.message, 'err');
@@ -2760,7 +3341,7 @@ async function trDsUpload() {
     $('trDsSpeedText').textContent = `已完成全部批次传输 · 平均 ${avgMbs >= 1 ? avgMbs.toFixed(1) : avgMbs.toFixed(2)} MB/s`;
     const rb = $('trDsResult');
     rb.className = 'tr-ds-result ' + (failedFiles.length ? 'warn' : 'ok');
-    rb.innerHTML = `<b>${failedFiles.length ? '⚠︎ 上传完成但有少量文件失败' : '✓ 上传完成，两个丹炉内部现在就能看到并选中！'}</b><br>` +
+    rb.innerHTML = `<b>${failedFiles.length ? '⚠︎ 上传完成但有少量文件失败' : '✓ 上传完成，各丹炉内部现在就能看到并选中！'}</b><br>` +
       `远端目录：<code>${escapeHtml(lastPath)}</code><br>` +
       `新写入 ${totalSaved} 个${totalSkipped ? `、跳过已存在 ${totalSkipped} 个` : ''}，补充触发词标签 ${totalCaps} 个，耗时 ${secs.toFixed(0)} 秒（平均 ${avgMbs.toFixed(1)} MB/s）` +
       (failedFiles.length ? `<br>失败文件：${escapeHtml(failedFiles.slice(0, 8).map((x) => x.file + '(' + x.error + ')').join('；'))}` : '') +
@@ -2852,37 +3433,388 @@ async function trDsBatchCaption() {
   } catch (e) { toast(e.message, 'err'); }
 }
 
-/* ---------------- 训练结果输出 ---------------- */
-async function trLoadOutputs(log = false, danlu = '') {
+/* ---------------- 训练结果输出（勾选批量下载 + 自选保存位置） ---------------- */
+function trLoadOutputs(log = false, danlu = '', opts = {}) {
+  const keyDanlu = danlu || tr.outDanlu || '';
+  return withInflight(`tr-outputs-${keyDanlu}`, () => trLoadOutputsInner(log, danlu, opts));
+}
+
+function trUpdateOutSelUI() {
+  const total = tr.outItems.length;
+  const sel = tr.outSelected.size;
+  const info = $('trOutSelInfo');
+  if (info) info.textContent = `已选 ${sel} / ${total} 项`;
+  const allChecked = total > 0 && sel === total;
+  ['trOutSelectAll', 'trOutSelectAllHead'].forEach((id) => {
+    const cb = $(id);
+    if (!cb) return;
+    cb.checked = allChecked;
+    cb.indeterminate = sel > 0 && sel < total;
+  });
+}
+
+function trUpdateDirUI() {
+  const label = $('trOutDirLabel');
+  const clearBtn = $('trOutClearDir');
+  if (!label) return;
+  if (tr.downloadDirHandle && tr.downloadDirName) {
+    label.textContent = `当前位置：📁 ${tr.downloadDirName}`;
+    label.title = `所有下载将直接写入该本地文件夹（${tr.downloadDirName}）`;
+    if (clearBtn) clearBtn.style.display = '';
+  } else {
+    label.textContent = '当前位置：每次下载时选择';
+    label.title = '';
+    if (clearBtn) clearBtn.style.display = 'none';
+  }
+}
+
+async function trLoadOutputsInner(log = false, danlu = '', opts = {}) {
   if (!state.sid) return;
   try {
-    const r = await trApi(`/outputs?log=${log ? 1 : 0}&danlu=${encodeURIComponent(danlu || '')}`);
+    const fresh = (opts.fresh || (log && !opts.auto)) ? 1 : 0;
+    const r = await trApi(`/outputs?log=${log ? 1 : 0}&danlu=${encodeURIComponent(danlu || '')}&fresh=${fresh}`, { timeoutMs: 30000 });
     const rc = (r.roots || []).length || 1;
     $('trOutRoot').textContent = `已扫描全部丹炉输出目录（${rc} 个目录，含各丹炉默认产物目录与自定义目录） · 共 ${r.items.length} 个权重文件 · 按最新保存时间排序`;
     $('trOutRoot').title = (r.roots || [r.root]).filter(Boolean).join('\n');
+    tr.outItems = r.items || [];
+    const valid = new Set(tr.outItems.map((i) => i.path));
+    for (const p of Array.from(tr.outSelected)) {
+      if (!valid.has(p)) tr.outSelected.delete(p);
+    }
+    trUpdateOutSelUI();
+
+    // 数据未变化时完全不动 DOM：不打断勾选、不闪屏、不丢滚动位置
+    const sig = JSON.stringify(tr.outItems.map((i) => [i.path, i.size, i.mtime, i.source]));
     const body = $('trOutBody');
-    if (!r.items.length) {
-      body.innerHTML = '<tr><td colspan="5" class="muted">还没有训练产出的权重文件 —— 训练开始后达到保存步数会自动出现在这里</td></tr>';
+    if (sig === tr._outSig && body.dataset.rendered === '1') return;
+    tr._outSig = sig;
+
+    if (!tr.outItems.length) {
+      body.innerHTML = '<tr><td colspan="6" class="muted">还没有训练产出的权重文件 —— 训练开始后达到保存步数会自动出现在这里</td></tr>';
+      body.dataset.rendered = '1';
       return;
     }
+    const wrap = $('trOutTableWrap');
+    const prevScroll = wrap ? wrap.scrollTop : 0;
     body.innerHTML = '';
-    r.items.forEach((it) => {
+    tr.outItems.forEach((it) => {
       const trEl = document.createElement('tr');
       const srcBadge = it.source ? `<span style="font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;background:rgba(34,197,94,.14);color:#16a34a;margin-left:6px;white-space:nowrap">${escapeHtml(it.source)}</span>` : '';
-      trEl.innerHTML = `<td style="font-weight:600">${escapeHtml(it.name)}${srcBadge}</td>
+      trEl.innerHTML = `<td style="text-align:center"><input type="checkbox" class="tr-out-check" ${tr.outSelected.has(it.path) ? 'checked' : ''}></td>
+        <td style="font-weight:600">${escapeHtml(it.name)}${srcBadge}</td>
         <td>${escapeHtml(it.size_h)}</td><td>${escapeHtml(it.mtime)}</td>
         <td class="muted small" style="max-width:260px;word-break:break-all">${escapeHtml(it.dir)}</td>
-        <td style="white-space:nowrap"><button class="tool-btn small primary">下载</button> <button class="tool-btn small">复制路径</button></td>`;
-      trEl.querySelectorAll('button')[0].onclick = () => {
+        <td style="white-space:nowrap"><button class="tool-btn small primary">下载</button> <button class="tool-btn small">复制路径</button><span class="tr-batch-progress"></span></td>`;
+      const cb = trEl.querySelector('.tr-out-check');
+      cb.onchange = () => {
+        if (cb.checked) tr.outSelected.add(it.path);
+        else tr.outSelected.delete(it.path);
+        trUpdateOutSelUI();
+      };
+      const dlBtn = trEl.querySelectorAll('button')[0];
+      const pTxt = trEl.querySelector('.tr-batch-progress');
+      dlBtn.onclick = () => downloadOutputItem(it, pTxt);
+      trEl.querySelectorAll('button')[1].onclick = () => copyText(it.path);
+      body.appendChild(trEl);
+    });
+    body.dataset.rendered = '1';
+    if (wrap) wrap.scrollTop = prevScroll;
+  } catch (e) { if (log) toast(e.message, 'err'); }
+}
+
+function trSetBatchProgress(visible, title, pct, text) {
+  const box = $('trBatchDlBox');
+  if (!box) return;
+  box.classList.toggle('hidden', !visible);
+  if (!visible) return;
+  if (title !== undefined) $('trBatchDlTitle').textContent = title;
+  if (pct !== undefined) $('trBatchDlBar').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  if (text !== undefined) $('trBatchDlText').textContent = text;
+}
+
+async function _fetchAndWrite(url, writable, onProgress, signal, fetchInit = null) {
+  let writerClosed = false;
+  try {
+    const resp = await fetch(url, { signal, cache: 'no-store', ...(fetchInit || {}) });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try { const j = await resp.json(); detail = j.detail || JSON.stringify(j); } catch (_) { /* ignore */ }
+      throw new Error(detail);
+    }
+    const total = Number(resp.headers.get('Content-Length')) || 0;
+    const reader = resp.body.getReader();
+    let received = 0;
+    const t0 = performance.now();
+    while (true) {
+      if (signal && signal.aborted) {
+        try { await reader.cancel(); } catch (_) {}
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+      await writable.write(value);
+      if (onProgress) {
+        const secs = Math.max(0.1, (performance.now() - t0) / 1000);
+        onProgress(received, total, received / secs);
+      }
+    }
+    await writable.close();
+    writerClosed = true;
+    if (onProgress) onProgress(total || received, total || received, 0);
+  } catch (err) {
+    if (!writerClosed) {
+      try { await writable.abort(err); } catch (_) {}
+    }
+    throw err;
+  }
+}
+
+async function _downloadToDirHandle(dirHandle, fileName, url, onProgress, signal) {
+  // 先请求确认响应成功后再打开目标文件句柄；失败时 abort 会丢弃临时写入，绝不留半截损坏权重
+  const resp = await fetch(url, { signal, cache: 'no-store' });
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try { const j = await resp.json(); detail = j.detail || JSON.stringify(j); } catch (_) {}
+    throw new Error(detail);
+  }
+  const total = Number(resp.headers.get('Content-Length')) || 0;
+  const fh = await dirHandle.getFileHandle(fileName, { create: true });
+  const writable = await fh.createWritable();
+  try {
+    const reader = resp.body.getReader();
+    let received = 0;
+    const t0 = performance.now();
+    while (true) {
+      if (signal && signal.aborted) {
+        try { await reader.cancel(); } catch (_) {}
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.byteLength;
+      await writable.write(value);
+      if (onProgress) {
+        const secs = Math.max(0.1, (performance.now() - t0) / 1000);
+        onProgress(received, total, received / secs);
+      }
+    }
+    await writable.close();
+  } catch (err) {
+    try { await writable.abort(err); } catch (_) {}
+    throw err;
+  }
+}
+
+async function downloadOutputItem(it, pTxt) {
+  if (!state.sid) { toast('尚未连接 SSH', 'err'); return; }
+  const url = trUrl(`/outputs/download?path=${enc(it.path)}`);
+  const ctrl = new AbortController();
+  const prog = (done, total, speed) => {
+    if (!pTxt) return;
+    const p = total ? Math.round(done * 100 / total) : 0;
+    pTxt.textContent = `${p}% · ${fmtBytes(speed || 0)}/s`;
+  };
+  try {
+    if (tr.downloadDirHandle) {
+      toast(`正在下载到「${tr.downloadDirName}」：${it.name}`);
+      await _downloadToDirHandle(tr.downloadDirHandle, it.name, url, prog, ctrl.signal);
+      toast(`已保存到「${tr.downloadDirName}」：${it.name}`, 'ok');
+      if (pTxt) pTxt.textContent = '已完成 ✓';
+      return;
+    }
+    if (window.showSaveFilePicker) {
+      let fh;
+      try {
+        fh = await window.showSaveFilePicker({ suggestedName: it.name });
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;  // 用户取消另存为，不报错
+        throw e;
+      }
+      const writable = await fh.createWritable();
+      await _fetchAndWrite(url, writable, prog, ctrl.signal);
+      toast('下载完成：' + it.name, 'ok');
+      if (pTxt) pTxt.textContent = '已完成 ✓';
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = it.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    toast('已开始浏览器下载（中文文件名已适配）', 'ok');
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    toast('下载失败：' + e.message, 'err');
+    if (pTxt) pTxt.textContent = '下载失败';
+  }
+}
+
+async function trPickDownloadDir() {
+  if (!window.showDirectoryPicker) {
+    toast('当前浏览器不支持直接写入指定文件夹，请用 Chrome / Edge 访问本工具，或使用「打包 ZIP 下载」', 'err');
+    return null;
+  }
+  try {
+    const handle = await window.showDirectoryPicker({ mode: 'readwrite', id: 'sshwb_weights' });
+    tr.downloadDirHandle = handle;
+    tr.downloadDirName = handle.name;
+    trUpdateDirUI();
+    toast(`已选定下载位置：${handle.name}（之后点「下载」或批量下载会直接存入此文件夹）`, 'ok');
+    return handle;
+  } catch (e) {
+    if (e && e.name === 'AbortError') return null;
+    toast('无法选择该文件夹：' + e.message, 'err');
+    return null;
+  }
+}
+
+async function trDownloadBatchByMode(mode) {
+  if (!state.sid) return;
+  if (tr._batchRunning) { toast('已有批量下载正在进行，可在进度条处取消'); return; }
+  const items = tr.outItems.filter((i) => tr.outSelected.has(i.path));
+  if (!items.length) { toast('请先勾选要下载的权重文件（可点左上角「全选」）', 'err'); return; }
+
+  let dirHandle = null;
+  if (mode === 'dir') {
+    // 用户点击瞬间直接唤起系统文件夹选择框（满足浏览器手势要求），也可沿用已选位置
+    if (tr.downloadDirHandle) {
+      dirHandle = tr.downloadDirHandle;
+    } else if (window.showDirectoryPicker) {
+      const picked = await trPickDownloadDir();
+      if (!picked) return;
+      dirHandle = picked;
+    } else {
+      toast('当前浏览器不支持文件夹直写，已改为浏览器逐个下载；或点「打包 ZIP 下载」', '');
+      mode = 'browser';
+    }
+  }
+
+  const ctrl = new AbortController();
+  tr._batchAbort = ctrl;
+  tr._batchRunning = true;
+  const btnIds = ['trOutPickDir', 'trOutDlBatchDir', 'trOutZipBatch', 'trOutBrowserBatch'];
+  btnIds.forEach((id) => { if ($(id)) $(id).disabled = true; });
+  const okList = [], failList = [];
+  const tStart = performance.now();
+  try {
+    if (mode === 'browser') {
+      // 浏览器原生下载逐个触发（间隔 1s，避免 Chrome 拦截多文件下载）
+      trSetBatchProgress(true, `浏览器逐个下载 0/${items.length}`, 0, '如浏览器顶部提示「下载多个文件」，请点击允许');
+      for (let i = 0; i < items.length; i++) {
+        if (ctrl.signal.aborted) break;
+        const it = items[i];
         const a = document.createElement('a');
         a.href = trUrl(`/outputs/download?path=${enc(it.path)}`);
         a.download = it.name;
         document.body.appendChild(a); a.click(); a.remove();
-      };
-      trEl.querySelectorAll('button')[1].onclick = () => copyText(it.path);
-      body.appendChild(trEl);
-    });
-  } catch (e) { if (log) toast(e.message, 'err'); }
+        okList.push(it.name);
+        trSetBatchProgress(true, `浏览器逐个下载 ${i + 1}/${items.length}`, (i + 1) * 100 / items.length, `已触发：${it.name}（下载详情请看浏览器下载列表）`);
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+      toast(`已触发 ${okList.length} 个文件下载，请在浏览器下载列表查看进度`, 'ok');
+      setTimeout(() => { if (!tr._batchRunning) trSetBatchProgress(false); }, 5000);
+    } else {
+      for (let i = 0; i < items.length; i++) {
+        if (ctrl.signal.aborted) break;
+        const it = items[i];
+        const url = trUrl(`/outputs/download?path=${enc(it.path)}`);
+        const onP = (done, total, speed) => {
+          const filePct = total ? done / total : 0;
+          trSetBatchProgress(true, `正在下载到「${dirHandle.name}」 (${i + 1}/${items.length})`,
+            ((i + filePct) * 100) / items.length,
+            `${it.name} · ${fmtBytes(done)} / ${fmtBytes(total || it.size)} · ${fmtBytes(speed || 0)}/s`);
+        };
+        try {
+          await _downloadToDirHandle(dirHandle, it.name, url, onP, ctrl.signal);
+          okList.push(it.name);
+        } catch (e) {
+          if (ctrl.signal.aborted || (e && e.name === 'AbortError')) break;
+          failList.push(`${it.name}：${e.message}`);
+        }
+      }
+      const secs = Math.round((performance.now() - tStart) / 1000);
+      const summary = `完成 ${okList.length} 个${failList.length ? `，失败 ${failList.length} 个` : ''} · 用时 ${secs}s`;
+      trSetBatchProgress(true, failList.length ? '批量下载结束（部分失败）' : '批量下载完成', failList.length ? undefined : 100, summary + (failList[0] ? ` · ${failList[0]}` : ''));
+      toast(summary, failList.length ? 'err' : 'ok');
+      if (failList.length) add_log_safe_batch(failList);
+    }
+  } finally {
+    tr._batchRunning = false;
+    tr._batchAbort = null;
+    btnIds.forEach((id) => { if ($(id)) $(id).disabled = false; });
+  }
+}
+
+function add_log_safe_batch(lines) {
+  console.warn('批量下载失败项：', lines);
+}
+
+async function trZipDownloadSelected() {
+  if (!state.sid) return;
+  if (tr._batchRunning) { toast('已有批量下载正在进行，可在进度条处取消'); return; }
+  const items = tr.outItems.filter((i) => tr.outSelected.has(i.path));
+  if (!items.length) { toast('请先勾选要打包下载的权重文件', 'err'); return; }
+  const fname = `weights_batch_${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}.zip`;
+  const url = trUrl('/outputs/download-zip');
+  const bodyInit = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ paths: items.map((i) => i.path) }) };
+
+  let writable = null;
+  let blobFallback = false;
+  try {
+    if (window.showSaveFilePicker) {
+      let fh;
+      try {
+        fh = await window.showSaveFilePicker({ suggestedName: fname, types: [{ description: 'ZIP 压缩包', accept: { 'application/zip': ['.zip'] } }] });
+      } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        throw e;
+      }
+      writable = await fh.createWritable();
+    } else {
+      blobFallback = true;
+    }
+  } catch (e) {
+    toast('无法准备保存位置：' + e.message, 'err');
+    return;
+  }
+
+  const ctrl = new AbortController();
+  tr._batchAbort = ctrl;
+  tr._batchRunning = true;
+  $('trOutZipBatch').disabled = true;
+  try {
+    trSetBatchProgress(true, `远端正在打包 ${items.length} 个权重文件为 ZIP…`, 5, '大文件打包需要一点时间，可点右上角取消');
+    if (!blobFallback) {
+      await _fetchAndWrite(url, writable, (done, total, speed) => {
+        const p = total ? Math.round(done * 100 / total) : 50;
+        trSetBatchProgress(true, `正在写入 ZIP 压缩包：${fname}`, p, `${fmtBytes(done)} / ${total ? fmtBytes(total) : '…'} · ${fmtBytes(speed || 0)}/s`);
+      }, ctrl.signal, bodyInit);
+    } else {
+      const resp = await fetch(url, { ...bodyInit, signal: ctrl.signal });
+      if (!resp.ok) { const j = await resp.json().catch(() => ({})); throw new Error(j.detail || `HTTP ${resp.status}`); }
+      const blob = await resp.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = fname;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    trSetBatchProgress(true, 'ZIP 打包下载完成 ✓', 100, `${items.length} 个权重已打包为 ${fname}`);
+    toast('ZIP 下载完成', 'ok');
+    setTimeout(() => { if (!tr._batchRunning) trSetBatchProgress(false); }, 6000);
+  } catch (e) {
+    if (e && e.name === 'AbortError') {
+      trSetBatchProgress(true, '已取消 ZIP 下载', 0, '未生成完整压缩包，未产生残留文件');
+      setTimeout(() => { if (!tr._batchRunning) trSetBatchProgress(false); }, 4000);
+    } else {
+      trSetBatchProgress(true, 'ZIP 下载失败', 0, e.message || String(e));
+      toast('ZIP 下载失败：' + (e.message || e), 'err');
+    }
+  } finally {
+    tr._batchRunning = false;
+    tr._batchAbort = null;
+    $('trOutZipBatch').disabled = false;
+  }
 }
 
 /* ---------------- 底模管理 / 上传 ---------------- */
@@ -2893,20 +3825,22 @@ async function trLoadModels(log = false) {
     tr.models = r;
     const box = $('trModelCards');
     box.innerHTML = '';
-    (r.models || []).forEach((m) => {
+    (r.models || []).filter((m) => m && m.id !== 't8anima').forEach((m) => {
       const el = document.createElement('div');
       el.className = 'tr-model-card' + (m.exists ? ' ok' : '');
       el.innerHTML = `<h4><span>${escapeHtml(m.name)}</span><span class="tr-badge ${m.exists ? 'ok' : 'err'}">${m.exists ? '✓ 已就位' : '缺失'}</span></h4>
         <div class="muted small">${escapeHtml(m.role)} · 权重 ${fmtBytes(m.size || 0)}</div>
         <div class="muted small">${escapeHtml(m.extra || '')}</div>
         <div class="tr-model-path">${escapeHtml(m.path)}</div>
-        <div class="tr-inline"><button class="tool-btn small primary" data-a="train">用它训练</button><button class="tool-btn small" data-a="copy">复制路径</button></div>`;
+        <div class="tr-inline"><button class="tool-btn small primary" data-a="train">用它训练</button><button class="tool-btn small" data-a="copy">复制路径</button>${m.id === 'krea2' ? '<button class="tool-btn small" data-a="fix403">修复 Krea2 403</button>' : ''}</div>`;
       el.querySelector('[data-a="train"]').onclick = () => {
         switchTrPanel('train');
         if (m.kind && tr.presets[m.kind]) trApplyPreset(m.kind);
         else $('trBaseModel').value = m.path;
       };
       el.querySelector('[data-a="copy"]').onclick = () => copyText(m.path);
+      const fbtn = el.querySelector('[data-a="fix403"]');
+      if (fbtn) fbtn.onclick = () => trFixKrea2();
       box.appendChild(el);
     });
     $('trOtherModels').innerHTML = (r.others || []).map((o) => `<div><span>${escapeHtml(o.path)}</span><button class="tool-btn small" data-p="${escapeHtml(o.path)}">用作底模</button></div>`).join('') || '<span class="muted">无其它 safetensors</span>';
@@ -3223,6 +4157,10 @@ function openTaskModal(taskId) {
           summary = '自动启动结果：' + srList.map((s) => s.ok ? `✓ ${s.local_url || '已启动'}` : `⚠︎ ${s.message || '未启动成功'}`).join('；');
         }
         if (t.result && t.result.ok === false) summary += (summary ? '\n' : '') + '⚠︎ 部分步骤未完成：' + (t.result.summary || JSON.stringify(t.result.failed || []));
+        const mi = t.meta_info || {};
+        if (mi.krea2_fix) {
+          summary += (summary ? '\n' : '') + `Krea2 403 自动绑定：${mi.krea2_fix.message || ''}`;
+        }
         if (t.post_error) summary += '\n后处理提示：' + t.post_error;
         $('taskModalSummary').textContent = summary;
         if (tr.taskTimer) { clearInterval(tr.taskTimer); tr.taskTimer = null; }
@@ -3253,7 +4191,7 @@ async function openDanluInfoModal(did) {
   if (!ent) return;
   try { const r = await hubPost('/danlus/analyze', { danlu: did }); ent = r.danlu || ent; trRefreshOverview(true); } catch (_) {}
   const a = ent.analysis || {};
-  const isBuiltin = did === 'aitoolkit' || did === 'akiba';
+  const isBuiltin = ent.source === 'builtin' || did === 'aitoolkit' || did === 'akiba';
   const rows = [
     ['名称', ent.name], ['标识 ID', ent.id], ['类型 / 识别为', `${ent.kind} / ${a.kind_guess || '-'}`],
     ['目录', ent.dir], ['端口', ent.port], ['UI 类型', ent.ui_type || a.ui_type || '-'],
@@ -3380,7 +4318,7 @@ async function openModelPullModal(danluId, catalogId) {
   $('modelPullModal').classList.remove('hidden');
   ensureMpStartBtn();
   if (!tr.danlus.length) {
-    try { const r = await trApi('/overview'); tr.danlus = r.danlus || []; } catch (_) {}
+    try { const r = await trApi('/overview'); tr.danlus = (r.danlus || []).filter((x) => x && x.id !== 't8anima'); } catch (_) {}
   }
   const sel = $('mpDanlu');
   sel.innerHTML = (tr.danlus || []).map((x) => `<option value="${escapeHtml(x.id)}">${escapeHtml(x.name)}${x.installed ? '' : '（未安装）'}</option>`).join('') || '<option value="aitoolkit">AI Toolkit 丹炉</option>';
@@ -3587,3 +4525,7 @@ $('mpManualFileInput').onchange = async (e) => {
     e.target.value = '';
   }
 };
+
+window.__trDebug = { tr, state, switchTrPanel, trShowIframe, trUpdateOutSelUI, trUpdateDirUI, refreshCurrentComponent, selfHealCurrentComponent, trApplyPreset, trFixKrea2, pullDanluByCard, trStartAndOpenUi, trLayout, trResetLayout };
+
+export { api };

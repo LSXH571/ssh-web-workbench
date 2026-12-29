@@ -1087,3 +1087,120 @@ h3 .svg-ic, h4 .svg-ic, b .svg-ic { margin-right: 5px; vertical-align: -0.18em; 
 #hubInfoTitle .svg-ic { width: 17px; height: 17px; margin-right: 6px; vertical-align: -0.22em; color: var(--accent-2, #3b82f6); }
 .log-icon .svg-ic { width: 14px; height: 14px; margin-right: 4px; vertical-align: -0.2em; }
 #trOutRoot, #trLogCurrent { font-weight: normal; }
+
+/* v3.0.5 原地自动刷新与批量下载样式 */
+.tr-keepalive-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+  padding: 6px 12px; margin: 0 0 8px;
+  border: 1px solid var(--border, rgba(148,163,184,.22));
+  border-radius: 8px;
+  background: rgba(59,130,246,.05);
+  font-size: 12px;
+}
+.tr-keepalive-bar .tr-ka-title { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+.tr-keepalive-bar .tr-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; margin: 0; }
+.tr-keepalive-bar .tr-ka-status { margin-left: auto; color: var(--muted, #64748b); font-variant-numeric: tabular-nums; }
+.tr-ka-status.ok { color: #16a34a; }
+.tr-ka-status.warn { color: #d97706; }
+
+.tr-out-toolbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding: 8px 0 10px;
+}
+.tr-out-toolbar .tr-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; margin: 0; }
+.tr-out-dir-label { font-size: 12px; color: var(--muted, #64748b); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tr-out-sep { flex: 1; min-width: 8px; }
+.tr-batch-dl {
+  border: 1px solid rgba(59,130,246,.35); border-radius: 8px;
+  padding: 10px 12px; margin-bottom: 10px; background: rgba(59,130,246,.07);
+}
+.tr-batch-dl-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 13px; }
+.tr-batch-dl .bar { height: 6px; background: rgba(148,163,184,.25); border-radius: 4px; overflow: hidden; margin-bottom: 6px; }
+.tr-batch-dl .bar-fill { height: 100%; width: 0%; background: #3b82f6; transition: width .2s; }
+.tr-batch-progress { font-size: 11px; color: #2563eb; display: block; margin-top: 2px; }
+
+/* v3.0.6 训练器界面可拖拽宽高 / 宽距调节（默认样式与原布局完全一致，分隔条采用零占位叠边设计） */
+.tr-top-zone { flex: none; min-height: 0; position: relative; }
+.tr-top-zone.tr-top-fixed { overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; border-bottom: 1px solid var(--border); }
+.tr-top-zone.tr-top-collapsed { border-bottom: none !important; }
+
+.tr-hsplit {
+  flex: none; position: relative; height: 8px; margin: -4px 0 -4px; z-index: 30;
+  cursor: row-resize; touch-action: none; display: flex; align-items: center; justify-content: center;
+}
+.tr-hsplit-line {
+  position: absolute; left: 0; right: 0; top: 50%; height: 2px; margin-top: -1px;
+  background: transparent; transition: background .12s ease;
+}
+.tr-hsplit-grip {
+  position: relative; width: 64px; height: 4px; border-radius: 99px;
+  background: rgba(148, 163, 184, .42); pointer-events: none; transition: background .12s;
+}
+.tr-hsplit:hover .tr-hsplit-line, .tr-hsplit:focus-within .tr-hsplit-line { background: rgba(59, 130, 246, .5); }
+.tr-hsplit:hover .tr-hsplit-grip { background: var(--accent, #3b82f6); }
+.tr-hsplit-actions {
+  position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
+  display: flex; gap: 6px; opacity: 0; pointer-events: none; transition: opacity .12s ease;
+}
+.tr-hsplit:hover .tr-hsplit-actions, .tr-hsplit:focus-within .tr-hsplit-actions,
+body.tr-resizing-h .tr-hsplit-actions { opacity: 1; pointer-events: auto; }
+.tr-split-mini-btn {
+  background: var(--bg-2, #1e293b); color: var(--text, #e2e8f0);
+  border: 1px solid var(--border-2, #475569); border-radius: 99px;
+  padding: 1px 8px; font-size: 11px; line-height: 16px; cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .22); white-space: nowrap;
+}
+.tr-split-mini-btn:hover { border-color: var(--accent, #3b82f6); color: var(--accent-2, #60a5fa); }
+
+.tr-vsplit {
+  flex: none; position: relative; width: 7px; margin-left: -1px; margin-right: -6px; z-index: 30;
+  cursor: col-resize; touch-action: none; align-self: stretch;
+}
+.tr-vsplit-line {
+  position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; margin-left: -1px;
+  background: transparent; transition: background .12s ease;
+}
+.tr-vsplit:hover .tr-vsplit-line { background: rgba(59, 130, 246, .5); }
+.tr-vsplit-center {
+  position: absolute; top: 132px; left: 50%; transform: translateX(-50%);
+  display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none;
+}
+.tr-vsplit-grip {
+  width: 4px; height: 36px; border-radius: 99px; background: rgba(148, 163, 184, .38);
+  transition: background .12s;
+}
+.tr-vsplit:hover .tr-vsplit-grip { background: var(--accent, #3b82f6); }
+.tr-vsplit-toggle {
+  width: 20px; height: 24px; padding: 0; border-radius: 6px;
+  border: 1px solid var(--border-2, #475569); background: var(--bg-2, #1e293b);
+  color: var(--muted, #94a3b8); font-size: 14px; line-height: 1; cursor: pointer;
+  opacity: 0; pointer-events: auto; transition: opacity .12s ease;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .22);
+}
+.tr-vsplit:hover .tr-vsplit-toggle, .tr-vsplit:focus-within .tr-vsplit-toggle,
+.tr-body.tr-side-collapsed .tr-vsplit-toggle { opacity: 1; }
+.tr-body.tr-side-collapsed .tr-icon-desk { display: none !important; }
+.tr-body.tr-side-collapsed .tr-vsplit-line { background: rgba(59, 130, 246, .35); }
+
+body.tr-resizing-h, body.tr-resizing-h * { cursor: row-resize !important; user-select: none !important; }
+body.tr-resizing-v, body.tr-resizing-v * { cursor: col-resize !important; user-select: none !important; }
+body.tr-resizing-h iframe, body.tr-resizing-v iframe { pointer-events: none !important; }
+body.tr-resizing-h #trTopSplit .tr-hsplit-line,
+body.tr-resizing-v #trSideSplit .tr-vsplit-line { background: var(--accent, #3b82f6); }
+
+/* 内嵌 WebUI 模式下自动撑满调整后的训练器区域，使上下/左右拖动立即可见 */
+.tr-panels.webui-mode { display: flex; flex-direction: column; overflow: hidden; }
+.tr-panels.webui-mode .tr-panel[data-tr-panel="webui"] {
+  flex: 1; min-height: 0; width: 100%; max-width: none; margin: 0;
+  display: flex; flex-direction: column;
+}
+.tr-panels.webui-mode .tr-panel[data-tr-panel="webui"].hidden { display: none !important; }
+.tr-panels.webui-mode .tr-panel-head { flex: none; }
+.tr-panels.webui-mode .tr-webui-frame:not(.hidden) {
+  flex: 1 1 auto; width: 100%; height: auto; min-height: 120px;
+}
+
+@media (hover: none) {
+  .tr-hsplit-actions { opacity: .92; pointer-events: auto; }
+  .tr-vsplit-toggle { opacity: 1; }
+}

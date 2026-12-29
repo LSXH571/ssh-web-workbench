@@ -223,7 +223,8 @@
     <!-- 训练器：丹炉控制台 + 图标桌面 + 训练/上传/输出/UI 面板 -->
     <section id="view-trainer" class="view">
       <div class="tr-root">
-        <!-- 丹炉总览状态条 -->
+        <!-- 丹炉总览状态条（可用下方分隔条调整高度或收起） -->
+        <div class="tr-top-zone" id="trTopZone">
         <div class="tr-topbar">
           <div class="tr-danlu-cards" id="trDanluCards">
             <div class="tr-danlu-card"><div class="muted small">正在探测机器与丹炉状态…</div></div>
@@ -242,17 +243,46 @@
             </div>
           </div>
         </div>
+        </div>
+
+        <!-- 10 秒原地自动刷新 / 防卡死守护组件 -->
+        <div class="tr-keepalive-bar" id="trKeepaliveBar">
+          <span class="tr-ka-title"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg> 每十秒自动刷新（防卡死）</span>
+          <label class="tr-check" title="每 10 秒只更新当前打开的组件数据，不刷新整页、不退出工作台、不断开 SSH"><input type="checkbox" id="trAutoRefreshComp" checked> 开启</label>
+          <button class="tool-btn small" id="trBtnCompRefreshNow">立即刷新当前组件</button>
+          <button class="tool-btn small" id="trBtnSelfHeal" title="清理超时挂起的请求并原地重绘当前面板，不重新登录也不断开连接">防卡死自愈</button>
+          <span class="tr-ka-status" id="trCompRefreshHint">就绪 · 每 10 秒原地更新</span>
+        </div>
+
+        <!-- 横向分隔条：上下拖动调整上方区域与下方训练器界面的高度边界（默认原样式） -->
+        <div class="tr-hsplit" id="trTopSplit" role="separator" aria-orientation="horizontal" tabindex="0" title="按住上下拖动调整训练器界面的上下位置与高度；双击恢复默认高度">
+          <div class="tr-hsplit-line"></div>
+          <div class="tr-hsplit-grip"></div>
+          <div class="tr-hsplit-actions">
+            <button type="button" class="tr-split-mini-btn" id="trTopCollapseBtn" title="收起或展开上方丹炉卡片区域">收起上方</button>
+            <button type="button" class="tr-split-mini-btn" id="trLayoutResetBtn" title="恢复默认布局（上下与左右宽距全部恢复原来样式）">默认布局</button>
+          </div>
+        </div>
 
         <div id="trRunningBar" class="tr-running-bar hidden"></div>
 
-        <div class="tr-body">
+        <div class="tr-body" id="trBody">
           <!-- 左侧：图标桌面（参照参考页图标风格） -->
-          <aside class="tr-icon-desk">
+          <aside class="tr-icon-desk" id="trIconDesk">
             <div class="tr-id-head" id="trIdHead"><div class="tr-id-title"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg><span>丹炉桌面图标</span></div><span class="muted">点击图标打开功能</span></div>
             <div class="tr-icon-scope" id="trIconScope"></div>
             <div class="tr-id-grid" id="trIconGrid"></div>
             <div class="tr-id-tip" id="trIconTip">图标由系统按训练器目录自动解析生成；检测到图形桌面时会同步写入远端桌面。</div>
           </aside>
+
+          <!-- 纵向分隔条：左右拖动调整左侧图标栏与训练器界面的左右宽度边界（默认原样式） -->
+          <div class="tr-vsplit" id="trSideSplit" role="separator" aria-orientation="vertical" tabindex="0" title="按住左右拖动调整训练器界面的左右宽度；拖到最左收起侧栏；双击恢复默认宽度">
+            <div class="tr-vsplit-line"></div>
+            <div class="tr-vsplit-center">
+              <button type="button" class="tr-vsplit-toggle" id="trSideToggleBtn" title="收起 / 展开左侧图标栏">‹</button>
+              <div class="tr-vsplit-grip"></div>
+            </div>
+          </div>
 
           <!-- 右侧：当前功能面板 -->
           <div class="tr-panels">
@@ -331,7 +361,7 @@
 
             <!-- 1. 上传训练集 -->
             <div class="tr-panel hidden" data-tr-panel="dataset">
-              <div class="tr-panel-head"><div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg> 上传训练集</h3><div class="muted small">支持选择整个本地文件夹（保留子目录与 Kohya 的「10_角色名」分层），上传后自动出现在两个丹炉内部的训练集选择里</div></div></div>
+              <div class="tr-panel-head"><div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg> 上传训练集</h3><div class="muted small">支持选择整个本地文件夹（保留子目录与 Kohya 的「10_角色名」分层），上传后自动出现在所有丹炉内部的训练集选择里</div></div></div>
               <div class="tr-card">
                 <div class="tr-form">
                   <div class="tr-field"><label>目标训练集名称（或绝对路径）</label><input id="trDsName" value="anima_dataset"></div>
@@ -348,7 +378,7 @@
                 </div>
                 <div class="tr-ds-opts">
                   <label><input type="checkbox" id="trDsSkipExisting" checked> 断点续传：跳过远端同名同大小文件</label>
-                  <label><input type="checkbox" id="trDsSyncDanlu" checked> 同步到两个丹炉内部训练集列表</label>
+                  <label><input type="checkbox" id="trDsSyncDanlu" checked> 同步到各丹炉内部训练集列表</label>
                 </div>
                 <div class="tr-inline" style="margin-top:10px; flex-wrap: wrap;">
                   <button type="button" class="tool-btn primary" id="trDsUploadBtn">开始上传</button>
@@ -371,7 +401,7 @@
                 <div class="tr-sub-head" style="margin-top:0"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg> 丹炉内部训练集可见性
                   <button class="tool-btn small" id="trDsSyncBtn">立即同步目录映射</button>
                 </div>
-                <div class="muted small" style="margin-bottom:8px">两个丹炉内部的训练集下拉/弹窗各自扫描自己的目录；开启同步后它们共同指向上面的共享目录，上传完即可在丹炉里直接选中：</div>
+                <div class="muted small" style="margin-bottom:8px">各丹炉内部的训练集下拉/弹窗各自扫描自己的目录；开启同步后它们共同指向上面的共享目录，上传完即可在丹炉里直接选中：</div>
                 <div id="trDsDanluVis" class="tr-ds-vis"><div class="muted small">打开「上传训练集」面板后自动检测…</div></div>
               </div>
               <div class="tr-sub-head"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg> 已有训练集 <button class="tool-btn small" id="trDsRefresh">刷新</button></div>
@@ -392,9 +422,25 @@
                 <div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg> 训练完成输出</h3><div class="muted small" id="trOutRoot">扫描训练输出目录中的 .safetensors 权重</div></div>
                 <button class="tool-btn" id="trOutRefresh">刷新输出目录</button>
               </div>
-              <div class="tr-table-wrap"><table class="tr-table">
-                <thead><tr><th>文件名</th><th>大小</th><th>修改时间</th><th>所在目录</th><th>操作</th></tr></thead>
-                <tbody id="trOutBody"><tr><td colspan="5" class="muted">暂无数据</td></tr></tbody>
+              <div class="tr-out-toolbar">
+                <label class="tr-check"><input type="checkbox" id="trOutSelectAll"> 全选</label>
+                <span class="muted small" id="trOutSelInfo">已选 0 项</span>
+                <button class="tool-btn small primary" id="trOutPickDir" title="选定一个本地文件夹后，直接写入该文件夹，无需浏览器逐个确认">选择下载位置</button>
+                <span class="tr-out-dir-label" id="trOutDirLabel">当前位置：每次下载选择</span>
+                <button class="tool-btn small" id="trOutClearDir" style="display:none">清除位置</button>
+                <span class="tr-out-sep"></span>
+                <button class="tool-btn small primary" id="trOutDlBatchDir">按所选位置批量下载</button>
+                <button class="tool-btn small" id="trOutZipBatch">打包 ZIP 下载选中</button>
+                <button class="tool-btn small" id="trOutBrowserBatch">浏览器逐个下载</button>
+              </div>
+              <div class="tr-batch-dl hidden" id="trBatchDlBox">
+                <div class="tr-batch-dl-head"><strong id="trBatchDlTitle">正在准备下载…</strong><button class="tool-btn small" id="trBatchDlCancel">取消下载</button></div>
+                <div class="bar"><div class="bar-fill" id="trBatchDlBar"></div></div>
+                <div class="muted small" id="trBatchDlText">0 / 0</div>
+              </div>
+              <div class="tr-table-wrap" id="trOutTableWrap"><table class="tr-table">
+                <thead><tr><th style="width:36px"><input type="checkbox" id="trOutSelectAllHead" title="全选"></th><th>文件名</th><th>大小</th><th>修改时间</th><th>所在目录</th><th>操作</th></tr></thead>
+                <tbody id="trOutBody"><tr><td colspan="6" class="muted">暂无数据</td></tr></tbody>
               </table></div>
             </div>
 
@@ -414,6 +460,16 @@
             <!-- 4. 底模管理 / 上传 -->
             <div class="tr-panel hidden" data-tr-panel="models">
               <div class="tr-panel-head"><div><h3><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg> 底模管理</h3><div class="muted small">底模上传后自动同步进所选丹炉的模型目录；也可从内置链接一键拉取（自动切换国内/国外源）</div></div><div class="tr-inline"><button class="tool-btn small primary" id="trModelsPullBtn">↓ 在线拉取底模</button><button class="tool-btn small" id="trModelsRefresh">刷新</button></div></div>
+              <div class="tr-card" style="margin-bottom:12px;border-color:rgba(245,158,11,.45);background:rgba(245,158,11,.06)">
+                <div class="tr-inline" style="flex-wrap:wrap;justify-content:space-between;gap:12px">
+                  <div style="flex:1;min-width:280px">
+                    <b>Krea2 报 403 / gated repo restricted？（本地优先 + 自动换源）</b>
+                    <div class="muted small" style="margin-top:4px">krea/Krea-2-Raw 是 HuggingFace 受限仓库，在 hf-mirror.com 无授权会返回 403。点右侧按钮会给 AI Toolkit 训练代码注入「本地优先 + 自动换源」补丁：运行时先查本地权重直接读（网页表单填仓库 ID 也不会再 403）；本地没有时自动从 ModelScope 免授权源下载，失败再自动切 hf-mirror / 官方。同时改绑数据库与落盘配置（自动备份）。</div>
+                  </div>
+                  <button class="tool-btn primary" id="trKrea2FixBtn">修复 Krea2 403（本地优先+自动换源）</button>
+                </div>
+                <div class="muted small" id="trKrea2FixMsg" style="margin-top:6px"></div>
+              </div>
               <div id="trModelCards" class="tr-model-cards"></div>
               <div class="tr-card" style="margin-top:14px">
                 <h4 style="margin:0 0 10px"><svg class="svg-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg> 上传本地底模到丹炉</h4>

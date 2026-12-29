@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-title SSH Web 工作台 启动器 v3.0.3
+title SSH Web 工作台 启动器 v1.0.1
 cd /d "%~dp0"
 
 rem 优先使用独立 exe 启动器（已内置后端与前端资源，无需本机 Python）

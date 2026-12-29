@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import shlex
+import sys
 import threading
 import time
 from pathlib import Path, PurePosixPath
@@ -432,13 +433,20 @@ def ordered_urls(urls_map):
     for u in order:
         if u and u not in out:
             out.append(u)
+    # 携带 HF Token 时优先官方 HuggingFace（hf-mirror 对受限仓库常直接返回 403，镜像回退仍保留）
+    if HF_TOKEN and u_hf and u_hf in out and u_hfm in out:
+        out.remove(u_hf)
+        if u_ms and u_ms in out:
+            out.insert(out.index(u_ms) + 1, u_hf)
+        else:
+            out.insert(0, u_hf)
     return out, reason
 
 # 2. 下载工具函数
 def probe_file(url):
     """返回 (total_size, supports_range, err_msg)。通过 Range: bytes=0-0 探测，兼容不返回 HEAD Content-Length 的 CDN。"""
     h = {"User-Agent": UA, "Range": "bytes=0-0"}
-    if HF_TOKEN and "huggingface" in url:
+    if HF_TOKEN and ("huggingface" in url or "hf-mirror.com" in url):
         h["Authorization"] = f"Bearer {HF_TOKEN}"
     try:
         req = urllib.request.Request(url, headers=h)
@@ -462,7 +470,7 @@ def probe_file(url):
 
 def download_single_stream(url, part, total, on_bytes):
     h = {"User-Agent": UA}
-    if HF_TOKEN and "huggingface" in url:
+    if HF_TOKEN and ("huggingface" in url or "hf-mirror.com" in url):
         h["Authorization"] = f"Bearer {HF_TOKEN}"
     existing = os.path.getsize(part) if os.path.exists(part) else 0
     if total and existing >= total:
@@ -501,7 +509,7 @@ def download_parallel(url, part, total, nthreads, on_bytes):
                 try:
                     pos = s0
                     h = {"User-Agent": UA, "Range": f"bytes={pos}-{e0}"}
-                    if HF_TOKEN and "huggingface" in url:
+                    if HF_TOKEN and ("huggingface" in url or "hf-mirror.com" in url):
                         h["Authorization"] = f"Bearer {HF_TOKEN}"
                     req = urllib.request.Request(url, headers=h)
                     with urllib.request.urlopen(req, timeout=40) as r:
@@ -698,14 +706,13 @@ def _write_remote_text(s, path: str, content: str, mode: str = "644"):
     parent = path.rsplit("/", 1)[0]
     srv.sftp_makedirs(sftp, parent)
     tmp = f"{path}.tmp.{secrets.token_hex(3)}"
-    with s.lock:
-        with sftp.open(tmp, "w") as f:
-            f.write(content)
-        sftp.chmod(tmp, int(mode, 8))
-        try:
-            sftp.posix_rename(tmp, path)
-        except Exception:
-            sftp.rename(tmp, path)
+    with sftp.open(tmp, "w") as f:
+        f.write(content)
+    sftp.chmod(tmp, int(mode, 8))
+    try:
+        sftp.posix_rename(tmp, path)
+    except Exception:
+        sftp.rename(tmp, path)
 
 
 def _registry_file(s) -> str:
@@ -728,15 +735,31 @@ def _alloc_local_port(danlus: list[dict], preferred: int = 0) -> int:
     return base
 
 
+def _builtin_default_dir(bid: str, profile: dict) -> str:
+    if bid == "aitoolkit":
+        return profile["aitk_dir"]
+    if bid == "akiba":
+        return profile["akiba_dir"]
+    return f"{profile['danlu_root'].rstrip('/')}/{bid}"
+
+
+def _builtin_default_models(bid: str, profile: dict, dir_path: str) -> str:
+    if bid == "aitoolkit":
+        return profile["aitk_models"]
+    if bid == "akiba":
+        return profile["akiba_models"]
+    return f"{dir_path.rstrip('/')}/models"
+
+
 def _builtin_entry(bid: str, profile: dict, port: Optional[int] = None, dir_override: str = "") -> dict:
     b = BUILTIN_DANLUS[bid]
-    dir_path = dir_override or (profile["aitk_dir"] if bid == "aitoolkit" else profile["akiba_dir"])
+    dir_path = dir_override or _builtin_default_dir(bid, profile)
     return {
         "id": bid, "name": b["name"], "kind": b["kind"],
         "repo_url": b["repo_url"], "clone_url": b["clone_url"], "branch": b["branch"],
         "submodules": b["submodules"],
         "dir": dir_path, "port": int(port or b["port"]), "local_port": b["local_port"],
-        "models_dir": profile["aitk_models"] if bid == "aitoolkit" else profile["akiba_models"],
+        "models_dir": _builtin_default_models(bid, profile, dir_path),
         "outputs_dir": profile["outputs_dir"], "own_datasets_dir": "",
         "venv_python": "", "start_cmd": "", "install_cmd": "",
         "source": "builtin", "color": b["color"], "emoji": b["emoji"], "icon_key": b["icon_key"],
@@ -753,16 +776,24 @@ def load_registry(s, refresh_from_disk: bool = False) -> list[dict]:
     saved = _read_remote_json(s, _registry_file(s), None)
     items: list[dict] = []
     if isinstance(saved, list):
-        items = [x for x in saved if isinstance(x, dict) and x.get("id")]
+        items = [x for x in saved if isinstance(x, dict) and x.get("id") and x.get("id") != "t8anima"]
 
     by_id = {x["id"]: x for x in items}
-    # 确保内置两个丹炉始终存在于选择列表中（未安装也显示为可拉取卡片）
+    # 确保内置丹炉始终存在于选择列表中（未安装也显示为可拉取卡片）
     paths_saved = _read_remote_json(s, f"{p['config_dir']}/paths.json", {})
-    for bid in ("aitoolkit", "akiba"):
-        port_key = "aitk_port" if bid == "aitoolkit" else "akiba_port"
-        s_port = int(paths_saved.get(port_key) or BUILTIN_DANLUS[bid]["port"]) if isinstance(paths_saved, dict) else BUILTIN_DANLUS[bid]["port"]
+    port_key_map = {"aitoolkit": "aitk_port", "akiba": "akiba_port"}
+    for bid in BUILTIN_DANLUS:
+        port_key = port_key_map.get(bid, "")
+        try:
+            s_port = int((paths_saved or {}).get(port_key) or BUILTIN_DANLUS[bid]["port"]) if isinstance(paths_saved, dict) else BUILTIN_DANLUS[bid]["port"]
+        except Exception:
+            s_port = BUILTIN_DANLUS[bid]["port"]
         if bid not in by_id:
             ent = _builtin_entry(bid, p, port=s_port)
+            # 避免与其它丹炉远程端口重复（例如秋叶被自定义到了 28010）
+            other_ports = {int(x.get("port") or 0) for x in items if x.get("id") != bid}
+            if int(ent["port"]) in other_ports:
+                ent["port"] = _pick_free_port(s, other_ports, int(BUILTIN_DANLUS[bid]["port"]))
             items.append(ent)
             by_id[bid] = ent
         else:
@@ -797,6 +828,12 @@ def load_registry(s, refresh_from_disk: bool = False) -> list[dict]:
 
 def save_registry(s, items: list[dict]):
     _REG_CACHE[s.sid] = items
+    tm = sys.modules.get("trainer")
+    if tm is not None and hasattr(tm, "invalidate_caches"):
+        try:
+            tm.invalidate_caches(s.sid)
+        except Exception:
+            pass
     p = _profile(s)
     _write_remote_text(s, _registry_file(s), json.dumps(items, ensure_ascii=False, indent=2))
 
@@ -943,15 +980,24 @@ def start_script_for(entry: dict, p: dict) -> str:
                .replace("{python}", entry.get("venv_python") or "python3")
                .replace("{hf_cache}", hf).replace("{home}", p["home"]))
     elif entry.get("kind") == "aitoolkit":
-        py = entry.get("venv_python") or f"{d}/.venv/bin/python"
-        cmd = (f"cd {_q(d)}/ui && export MODELS_PATH={_q(models_dir)} HF_HOME={_q(hf)} "
-               "HF_ENDPOINT=https://hf-mirror.com NO_ALBUMENTATIONS_UPDATE=1 && "
-               f"exec npm run start -- --port {port}")
+        db_p = f"{d}/aitk_db.db"
+        cmd = (
+            f"cd {_q(d)}/ui || exit 1\n"
+            f"export MODELS_PATH={_q(models_dir)} HF_HOME={_q(hf)} NO_ALBUMENTATIONS_UPDATE=1\n"
+            'export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"\n'
+            f'if [ -z "${{HF_TOKEN:-}}" ] && [ -f {_q(db_p)} ]; then\n'
+            f"  HF_TOKEN=$(python3 -c \"import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);r=c.execute('select value from Settings where key=?',('HF_TOKEN',)).fetchone();print(r[0] if r else '')\" {_q(db_p)} 2>/dev/null || true)\n"
+            "  export HF_TOKEN\n"
+            "fi\n"
+            f"exec npm run start -- --port {port}"
+        )
     elif entry.get("kind") == "akiba":
         py = f"{d}/venv/bin/python"
-        cmd = (f"cd {_q(d)} && export HF_HOME={_q(hf)} HF_ENDPOINT=https://hf-mirror.com PYTHONUTF8=1 && "
-               f"exec {py} gui.py --host 127.0.0.1 --port {port} --no-open-browser "
-               "--skip-prepare-environment --skip-prepare-onnxruntime")
+        cmd = (
+            f"cd {_q(d)} && export HF_HOME={_q(hf)} HF_ENDPOINT=${{HF_ENDPOINT:-https://hf-mirror.com}} PYTHONUTF8=1 && "
+            f"exec {_q(py)} gui.py --host 127.0.0.1 --port {port} --no-open-browser "
+            "--skip-prepare-environment --skip-prepare-onnxruntime"
+        )
     else:
         cands = ((entry.get("analysis") or {}).get("start_candidates")) or []
         chosen = None
@@ -962,7 +1008,7 @@ def start_script_for(entry: dict, p: dict) -> str:
         if chosen is None and cands:
             chosen = cands[0]
         if chosen is None:
-            cmd = f"echo '未找到可自动启动的 WebUI 入口，请在自定义设置中填写启动命令' >&2; exit 1"
+            cmd = "echo '未找到可自动启动的 WebUI 入口，请在自定义设置中填写启动命令' >&2; exit 1"
         elif chosen.get("is_node"):
             nd = entry["dir"]
             if entry.get("analysis", {}).get("node_ui_dir"):
@@ -970,19 +1016,19 @@ def start_script_for(entry: dict, p: dict) -> str:
             cmd = (f"cd {_q(nd)} && export PORT={port} && "
                    f"(exec npm run dev -- --port {port} || exec npm run start -- --port {port})")
         elif chosen.get("use_gradio_env"):
-            cmd = (f"cd {_q(d)} && export GRADIO_SERVER_NAME=127.0.0.1 GRADIO_SERVER_PORT={port} PORT={port} && "
-                   f"exec {chosen['cmd']}")
+            cmd = f"cd {_q(d)} && export GRADIO_SERVER_NAME=127.0.0.1 GRADIO_SERVER_PORT={port} PORT={port} && exec {chosen['cmd']}"
         else:
             cmd = f"cd {_q(d)} && export PORT={port} GRADIO_SERVER_PORT={port} GRADIO_SERVER_NAME=127.0.0.1 && exec {chosen['cmd']}"
 
-    return """#!/bin/bash
-export PATH={node_dir + ':/usr/local/bin:' if node_dir else '/usr/local/bin:'}$PATH
+    path_prefix = (node_dir + ":/usr/local/bin:") if node_dir else "/usr/local/bin:"
+    return f"""#!/bin/bash
+export PATH="{path_prefix}$PATH"
 export HF_HOME={_q(hf)}
 export HF_ENDPOINT=${{HF_ENDPOINT:-https://hf-mirror.com}}
 export PYTHONUNBUFFERED=1
 export PYTHONUTF8=1
-cd {_q(d)}
-echo $$ > {p['danlu_root']}/run/{did}.pid
+cd {_q(d)} || exit 1
+echo $$ > {_q(p['danlu_root'] + '/run/' + did + '.pid')}
 {cmd}
 """
 
@@ -995,9 +1041,20 @@ def start_danlu_ui(s, danlu_id: str, wait_s: int = 22) -> dict:
     remote_port = int(entry.get("port") or 7860)
     port_key = "aitk_port" if danlu_id == "aitoolkit" else ("akiba_port" if danlu_id == "akiba" else "")
     if port_key:
-        _, po, _ = _run(s, "python3 -c \"import json;print(json.load(open({_q(p['config_dir'] + '/paths.json')})).get('{port_key}',''))\" 2>/dev/null || true", timeout=10)
-        if po.strip().isdigit():
-            remote_port = int(po.strip())
+        ps_cfg = _read_remote_json(s, f"{p['config_dir']}/paths.json", {})
+        pv = ps_cfg.get(port_key) if isinstance(ps_cfg, dict) else None
+        try:
+            if pv not in (None, "") and int(pv) > 0:
+                remote_port = int(pv)
+        except Exception:
+            pass
+
+    # 启动前自动修复 AI Toolkit Krea2 本地权重绑定与运行时自动换源补丁（尽力而为，不影响启动流程）
+    try:
+        if entry.get("kind") == "aitoolkit":
+            fix_krea2_jobs(s, entry)
+    except Exception:
+        pass
 
     start_sh = f"{p['danlu_root']}/bin/start_{danlu_id}.sh"
     script = start_script_for(entry, p)
@@ -1331,6 +1388,12 @@ def _post_task_finish(s, task: dict, log_text: str, exit_code: int):
                 _run(s, f"rm -f {_q(cfg_path)}", timeout=5)
             if res and res.get("ok") and meta.get("catalog_id"):
                 _apply_model_binding(s, meta["danlu_id"], meta["catalog_id"], meta.get("models_root") or res["dest_root"])
+                if meta.get("catalog_id") == "krea2":
+                    # Krea2 权重下载完成后自动把 WebUI 中引用受限仓库的任务改绑到本地文件，闭环修复 403
+                    try:
+                        meta["krea2_fix"] = fix_krea2_jobs(s)
+                    except Exception as e:
+                        meta["krea2_fix"] = {"ok": False, "message": str(e)[:200]}
     except Exception as e:
         meta["post_error"] = str(e)[:300]
     task["result"] = res
@@ -1386,7 +1449,7 @@ def clear_session_cache(sid: str):
 def start_builtin_pull(s, target: str = "aitoolkit", install_deps: bool = True, start_ui: bool = True,
                        repair: bool = False, dir_override: str = "") -> dict:
     """启动内置丹炉拉取后台任务（供 hub 路由与 trainer 安装接口共同调用）。"""
-    targets = ["aitoolkit", "akiba"] if target == "all" else [target]
+    targets = list(BUILTIN_DANLUS.keys()) if target == "all" else [target]
     for t in targets:
         if t not in BUILTIN_DANLUS:
             raise HTTPException(400, f"不支持的内置丹炉：{t}")
@@ -1410,7 +1473,9 @@ def start_builtin_pull(s, target: str = "aitoolkit", install_deps: bool = True, 
             elif ent.get("kind") == "akiba":
                 ent["models_dir"] = ent.get("models_dir") or f"{ent['dir']}/sd-models"
         ent["shortcuts"] = build_shortcuts(ent, p)
-        body, node_dir = _builtin_pull_script(bid, ent, p, {"install_deps": install_deps, "repair": repair})
+        body, node_dir = _builtin_pull_script(bid, ent, p, {
+            "install_deps": install_deps, "repair": repair,
+        })
         if node_dir:
             ent["node_bin_dir"] = node_dir
         scripts_parts.append(f"\necho '\\n########## 拉取 {b['name']} ##########'\n" + body + "\n")
@@ -1453,10 +1518,11 @@ def _builtin_pull_script(bid: str, entry: dict, p: dict, opts: dict) -> str:
     repair = bool(opts.get("repair", False))
     arch_suffix = "arm64" if p.get("arch") == "aarch64" else "x64"
     node_dir = f"{p['danlu_root']}/node20"
+    result_json = json.dumps({"ok": True, "danlu_id": bid}, ensure_ascii=False)
 
-    common = """
+    common = f"""
 echo "================ 拉取环境检查 ================"
-echo "目标目录: {d}   端口: {port}"
+echo "目标目录: {d}   端口: {port}   丹炉: {bid}"
 export PATH={node_dir}/bin:/usr/local/bin:$PATH
 export HF_HOME={_q(p['hf_cache'])} HF_ENDPOINT=https://hf-mirror.com NO_ALBUMENTATIONS_UPDATE=1
 mkdir -p {_q(p['danlu_root'] + '/bin')} {_q(p['datasets_dir'])} {_q(p['outputs_dir'])} {_q(p['hf_cache'])}
@@ -1471,7 +1537,7 @@ fi
 # 拉取仓库（GitHub 直连失败自动切换 ghfast 加速镜像）
 if [ -d {_q(d + '/.git')} ]; then
   echo "目录已存在 git 仓库，执行 git pull 更新 ..."
-  cd {_q(d)}
+  cd {_q(d)} || exit 11
   git -c http.version=HTTP/1.1 pull --ff-only || echo "[提示] git pull 跳过（保留本地现有代码）"
 else
   if [ -d {_q(d)} ] && [ "$(ls -A {_q(d)} 2>/dev/null | head -1)" ]; then
@@ -1485,13 +1551,13 @@ else
     echo "GitHub 直连失败，自动切换加速镜像 ghfast.top 重试 ..."
     git -c http.version=HTTP/1.1 clone --depth 1 {sub} {_q('https://ghfast.top/' + repo)} {_q(d)}
   fi
-  cd {_q(d)}
+  cd {_q(d)} || exit 12
   git -c url."https://ghfast.top/https://github.com/".insteadOf="https://github.com/" submodule update --init --depth 1 --recursive 2>/dev/null || true
 fi
 mkdir -p {_q(d + '/logs')}
 """
     if bid == "aitoolkit":
-        body = common + """
+        body = common + f"""
 if [ "{install_deps}" = "True" ]; then
   echo "==== [1/3] Python 虚拟环境与依赖（优先复用系统已有 torch） ===="
   if [ ! -x {_q(d + '/.venv/bin/python')} ] || [ "{repair}" = "True" ]; then
@@ -1515,7 +1581,7 @@ if [ "{install_deps}" = "True" ]; then
   if [ "$NEED_NODE" = "1" ]; then
     echo "安装便携 Node.js v20 到 {node_dir} ..."
     mkdir -p {_q(node_dir)}
-    curl -fsSL -m 300 -o /tmp/wb_node20.tar.xz https://registry.npmmirror.com/-/binary/node/v20.19.0/node-v20.19.0-linux-{arch_suffix}.tar.xz || \\
+    curl -fsSL -m 300 -o /tmp/wb_node20.tar.xz https://registry.npmmirror.com/-/binary/node/v20.19.0/node-v20.19.0-linux-{arch_suffix}.tar.xz || \
       curl -fsSL -m 300 -o /tmp/wb_node20.tar.xz https://nodejs.org/dist/v20.19.0/node-v20.19.0-linux-{arch_suffix}.tar.xz
     tar -xJf /tmp/wb_node20.tar.xz -C {_q(node_dir)} --strip-components=1
     export PATH={_q(node_dir)}/bin:$PATH
@@ -1533,14 +1599,14 @@ if [ "{install_deps}" = "True" ]; then
 else
   echo "已按设置跳过依赖安装（仅拉取代码）"
 fi
-echo '__HUB_RESULT__{"ok": true, "danlu_id": "aitoolkit"}'
+echo '__HUB_RESULT__{result_json}'
 """
         return body, node_dir
 
     # akiba (lora-scripts-next)
     kvenv = f"{d}/extensions/kohya/.venv"
     py310 = "/usr/bin/python3.10"
-    body = common + """
+    body = common + f"""
 if [ "{install_deps}" = "True" ]; then
   echo "==== [1/3] GUI 环境与 uv ===="
   if [ ! -x {_q(d + '/venv/bin/python')} ] || [ "{repair}" = "True" ]; then
@@ -1556,18 +1622,22 @@ if [ "{install_deps}" = "True" ]; then
 
   echo "==== [2/3] Kohya / Anima 独立训练环境（首次安装约需数分钟下载 CUDA 包） ===="
   KPY={_q(kvenv + '/bin/python')}
+  KENV={_q(kvenv)}
   if [ -x {py310} ]; then PYBASE={py310}; else PYBASE=$(command -v python3.10 || command -v python3); fi
-  echo "使用解释器 $PYBASE 创建训练环境"
-  if [ ! -x "$KPY" ] || [ "{repair}" = "True" ]; then
-    mkdir -p {_q(d + '/extensions/kohya')}
+  mkdir -p {_q(d + '/extensions/kohya')}
+
+  install_kohya_fresh() {{
+    if [ -L "$KENV" ]; then rm -f "$KENV"; fi
+    echo "使用解释器 $PYBASE 新建独立 Kohya 训练环境"
     $UV venv --python "$PYBASE" {_q(kvenv)} --clear
-    $UV pip install --python "$KPY" --index-url https://download.pytorch.org/whl/cu128 torch==2.7.0+cu128 torchvision==0.22.0+cu128 || \\
+    $UV pip install --python "$KPY" --index-url https://download.pytorch.org/whl/cu128 torch==2.7.0+cu128 torchvision==0.22.0+cu128 || \
       $UV pip install --python "$KPY" --index-url https://download.pytorch.org/whl/cu121 torch torchvision
-    $GPY -c "from mikazuki.engines.kohya.environment import TRAINING_DEPS; open('/tmp/wb_kohya_deps.txt','w').write('\\n'.join(TRAINING_DEPS))" && \\
-      $UV pip install --python "$KPY" --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r /tmp/wb_kohya_deps.txt
-  fi
-  cd {_q(d)}
-  $GPY - <<'PYEOF'
+    $GPY -c "from mikazuki.engines.kohya.environment import TRAINING_DEPS; open('/tmp/wb_kohya_deps_{bid}.txt','w').write('\\n'.join(TRAINING_DEPS))" && \
+      $UV pip install --python "$KPY" --index-url https://pypi.tuna.tsinghua.edu.cn/simple -r /tmp/wb_kohya_deps_{bid}.txt
+  }}
+
+  audit_kohya() {{
+    cd {_q(d)} && $GPY - <<'PYEOF'
 import sys
 sys.path.insert(0, {json.dumps(d)})
 from pathlib import Path
@@ -1579,15 +1649,540 @@ a = audit_environment(rt)
 print("Kohya 环境审计:", a.get("ok"), a.get("errors", [])[:2])
 if a.get("ok"):
     write_state(rt, "ready", {{"audit": a, **fingerprint_facts(rt)}})
-    print("秋叶训练引擎状态已标记为 ready")
+    print("训练引擎状态已标记为 ready")
+sys.exit(0 if a.get("ok") else 3)
 PYEOF
-  echo "==== [3/3] 秋叶训练器拉取/安装完成 ===="
+  }}
+
+  if [ ! -x "$KPY" ] || [ "{repair}" = "True" ]; then
+    install_kohya_fresh
+  fi
+  if ! audit_kohya; then
+    echo "[警告] Kohya 环境审计未全部通过，请在引擎设置页查看详情"
+  fi
+  echo "==== [3/3] 训练器拉取/安装完成 ===="
 else
   echo "已按设置跳过依赖安装（仅拉取代码）"
 fi
-echo '__HUB_RESULT__{"ok": true, "danlu_id": "akiba"}'
+echo '__HUB_RESULT__{result_json}'
 """
     return body, ""
+
+
+# ---------------------------------------------------------------------------
+# Krea2 403 gated repo 修复：本地权重检索 + AI Toolkit SQLite Job 配置改绑 + HF Token 同步
+# ---------------------------------------------------------------------------
+_KREA2_FIX_SCRIPT = r'''
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import time
+import urllib.request
+
+DEFAULT_MIN_WEIGHT = 5 * 1024 * 1024 * 1024  # 主 DiT 权重至少 5GB（Raw bf16 为 26.3GB），排除 LFS 指针/残片/小文件
+
+
+MIN_BYTES = DEFAULT_MIN_WEIGHT
+
+def is_real_weight(p):
+    try:
+        return bool(p and p.endswith(".safetensors") and not p.endswith(".part") and os.path.isfile(p) and os.path.getsize(p) >= MIN_BYTES)
+    except Exception:
+        return False
+
+
+def is_local_te(d):
+    try:
+        if not d or not os.path.isdir(d) or not os.path.isfile(os.path.join(d, "config.json")):
+            return False
+        return any(x.endswith(".safetensors") for x in os.listdir(d)) or os.path.isfile(os.path.join(d, "model.safetensors.index.json"))
+    except Exception:
+        return False
+
+
+def is_local_vae(d):
+    try:
+        if not d or not os.path.isdir(d):
+            return False
+        if os.path.isfile(os.path.join(d, "diffusion_pytorch_model.safetensors")):
+            return True
+        return any(x.endswith(".safetensors") for x in os.listdir(d))
+    except Exception:
+        return False
+
+
+def search_file(dirs, name_pred, min_bytes=MIN_BYTES, max_depth=4):
+    seen = set()
+    best = []
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        rd = os.path.realpath(d)
+        if rd in seen:
+            continue
+        seen.add(rd)
+        b0 = os.path.normpath(d).rstrip(os.sep)
+        b_depth = b0.count(os.sep)
+        visited = 0
+        for root, dn, fn in os.walk(d):
+            rel_depth = os.path.normpath(root).rstrip(os.sep).count(os.sep) - b_depth
+            dn[:] = [x for x in dn if not x.startswith(".") and x not in ("node_modules", "venv", ".venv", "site-packages")]
+            if rel_depth >= max_depth:
+                dn[:] = []
+            for f in fn:
+                visited += 1
+                if name_pred(f):
+                    fp = os.path.join(root, f)
+                    try:
+                        sz = os.path.getsize(fp)
+                        if sz >= min_bytes:
+                            best.append((0 if "krea2_raw" in f.lower() else 1, -sz, fp))
+                    except Exception:
+                        pass
+            if visited > 25000:
+                break
+    if not best:
+        return ""
+    best.sort()
+    return best[0][2]
+
+
+def search_hf_cache_dirs(hf_home, sub_repo, pred, need_files=False):
+    hub = os.path.join(hf_home, "hub") if os.path.basename(hf_home.rstrip("/")) != "hub" else hf_home
+    snap_root = os.path.join(hub, sub_repo, "snapshots")
+    out = []
+    if os.path.isdir(snap_root):
+        for name in sorted(os.listdir(snap_root), reverse=True):
+            p = os.path.join(snap_root, name)
+            if pred(p):
+                out.append(p)
+    return out
+
+
+_KREA2_PY_BLOCK = '# [WB-KREA2-AUTOFIX-BEGIN]\nimport json as _wb_json\nimport os as _wb_os\nimport sqlite3 as _wb_sqlite3\nimport time as _wb_time\n\n_WB_AITK_DIR = _wb_os.path.abspath(_wb_os.path.join(_wb_os.path.dirname(__file__), "..", "..", ".."))\n_WB_K2_CACHE_JSON = _wb_os.path.join(_WB_AITK_DIR, ".wb_krea2_local_cache.json")\n\n\ndef _wb_k2_min_bytes():\n    try:\n        return int(_wb_os.environ.get("WB_KREA2_MIN_BYTES") or (3 * 1024 * 1024 * 1024))\n    except Exception:\n        return 3 * 1024 * 1024 * 1024\n\n\ndef _wb_k2_models_roots():\n    roots = []\n    for v in (_wb_os.environ.get("MODELS_PATH") or "",):\n        if v:\n            roots.append(v)\n    try:\n        dbp = _wb_os.path.join(_WB_AITK_DIR, "aitk_db.db")\n        if _wb_os.path.isfile(dbp):\n            con = _wb_sqlite3.connect(dbp, timeout=2)\n            for (val,) in con.execute("SELECT value FROM Settings WHERE key=\'MODELS_PATH\'"):\n                if val:\n                    roots.append(val)\n            con.close()\n    except Exception:\n        pass\n    roots.extend([\n        _wb_os.path.join(_WB_AITK_DIR, "models"),\n        "/root/models",\n        "/root/autodl-tmp/models",\n        "/root/autodl-tmp/krea2/models",\n    ])\n    out = []\n    for r in roots:\n        if r and r not in out:\n            out.append(r.rstrip("/"))\n    return out\n\n\ndef _wb_k2_read_cache():\n    try:\n        if _wb_os.path.isfile(_WB_K2_CACHE_JSON):\n            return _wb_json.load(open(_WB_K2_CACHE_JSON, encoding="utf-8")) or {}\n    except Exception:\n        pass\n    return {}\n\n\ndef _wb_k2_write_cache(d):\n    try:\n        tmp = _WB_K2_CACHE_JSON + ".tmp"\n        with open(tmp, "w", encoding="utf-8") as f:\n            _wb_json.dump(d, f, ensure_ascii=False)\n        _wb_os.replace(tmp, _WB_K2_CACHE_JSON)\n    except Exception:\n        pass\n\n\ndef _wb_k2_is_te_dir(d):\n    try:\n        return bool(d and _wb_os.path.isdir(d)\n                    and _wb_os.path.isfile(_wb_os.path.join(d, "config.json"))\n                    and (_wb_os.path.isfile(_wb_os.path.join(d, "model.safetensors.index.json"))\n                         or any(x.endswith(".safetensors") for x in _wb_os.listdir(d))))\n    except Exception:\n        return False\n\n\ndef _wb_k2_is_vae_dir(d):\n    try:\n        return bool(d and _wb_os.path.isdir(d)\n                    and (_wb_os.path.isfile(_wb_os.path.join(d, "config.json"))\n                         and any(x.endswith(".safetensors") for x in _wb_os.listdir(d))\n                         or _wb_os.path.isdir(_wb_os.path.join(d, "vae"))))\n    except Exception:\n        return False\n\n\ndef _wb_k2_walk_find(roots, pred, max_depth=4, max_files=8000):\n    seen = set()\n    for base in roots:\n        if not base or not _wb_os.path.isdir(base):\n            continue\n        rb = _wb_os.path.realpath(base)\n        if rb in seen:\n            continue\n        seen.add(rb)\n        b0 = _wb_os.path.normpath(base).rstrip(_wb_os.sep)\n        bd = b0.count(_wb_os.sep)\n        visited = 0\n        for root, dn, fn in _wb_os.walk(base):\n            rd = _wb_os.path.normpath(root).rstrip(_wb_os.sep).count(_wb_os.sep) - bd\n            dn[:] = [x for x in dn if not x.startswith(".") and x not in ("node_modules", "venv", ".venv", "site-packages", "__pycache__")]\n            if rd >= max_depth:\n                dn[:] = []\n            for name in fn:\n                visited += 1\n                if pred(name, root):\n                    return _wb_os.path.join(root, name)\n            if visited > max_files:\n                break\n    return ""\n\n\ndef _wb_k2_find_local_base():\n    c = _wb_k2_read_cache().get("base")\n    if c and _wb_os.path.isfile(c) and _wb_os.path.getsize(c) >= _wb_k2_min_bytes():\n        return c\n    mroots = _wb_k2_models_roots()\n    cands = [\n        _wb_os.environ.get("WB_KREA2_LOCAL_WEIGHT") or "",\n        _wb_os.path.join(_WB_AITK_DIR, "models", "krea2_raw_bf16", "krea2_raw_bf16.safetensors"),\n    ] + [_wb_os.path.join(r, "krea2_raw_bf16", "krea2_raw_bf16.safetensors") for r in mroots]\n    hf_home = _wb_os.environ.get("HF_HOME") or _wb_os.path.expanduser("~/.cache/huggingface")\n    snap = _wb_os.path.join(hf_home, "hub", "models--krea--Krea-2-Raw", "snapshots")\n    if _wb_os.path.isdir(snap):\n        for s in sorted(_wb_os.listdir(snap), reverse=True):\n            cands.append(_wb_os.path.join(snap, s, "raw.safetensors"))\n    min_b = _wb_k2_min_bytes()\n    for p in cands:\n        try:\n            if p and p.endswith(".safetensors") and _wb_os.path.isfile(p) and _wb_os.path.getsize(p) >= min_b:\n                d = _wb_k2_read_cache()\n                d["base"] = p\n                _wb_k2_write_cache(d)\n                return p\n        except Exception:\n            continue\n\n    def pred(f, root):\n        fl = f.lower()\n        return fl.endswith(".safetensors") and (("krea" in fl and "raw" in fl) or fl == "raw.safetensors")\n\n    found = _wb_k2_walk_find(mroots + [_wb_os.path.join(_WB_AITK_DIR, "models")], pred, max_depth=4)\n    if found and _wb_os.path.getsize(found) >= min_b:\n        d = _wb_k2_read_cache()\n        d["base"] = found\n        _wb_k2_write_cache(d)\n        return found\n    return ""\n\n\ndef _wb_k2_find_local_te():\n    c = _wb_k2_read_cache().get("te")\n    if _wb_k2_is_te_dir(c):\n        return c\n    mroots = _wb_k2_models_roots()\n    cands = [\n        _wb_os.path.join(_WB_AITK_DIR, "models", "krea2_raw_bf16", "qwen3vl"),\n    ] + [_wb_os.path.join(r, "krea2_raw_bf16", "qwen3vl") for r in mroots]\n    for p in cands:\n        if _wb_k2_is_te_dir(p):\n            d = _wb_k2_read_cache(); d["te"] = p; _wb_k2_write_cache(d)\n            return p\n    hf_home = _wb_os.environ.get("HF_HOME") or _wb_os.path.expanduser("~/.cache/huggingface")\n    snap = _wb_os.path.join(hf_home, "hub", "models--Qwen--Qwen3-VL-4B-Instruct", "snapshots")\n    if _wb_os.path.isdir(snap):\n        for s in sorted(_wb_os.listdir(snap), reverse=True):\n            p = _wb_os.path.join(snap, s)\n            if _wb_k2_is_te_dir(p):\n                d = _wb_k2_read_cache(); d["te"] = p; _wb_k2_write_cache(d)\n                return p\n    return ""\n\n\ndef _wb_k2_find_local_vae():\n    c = _wb_k2_read_cache().get("vae")\n    if _wb_k2_is_vae_dir(c):\n        return c\n    mroots = _wb_k2_models_roots()\n    cands = []\n    for r in mroots + [_wb_os.path.join(_WB_AITK_DIR, "models")]:\n        cands.append(_wb_os.path.join(r, "krea2_raw_bf16", "qwen_image"))\n        cands.append(_wb_os.path.join(r, "krea2_raw_bf16", "qwen_image", "vae"))\n    for p in cands:\n        if _wb_k2_is_vae_dir(p):\n            d = _wb_k2_read_cache(); d["vae"] = p; _wb_k2_write_cache(d)\n            return p\n    hf_home = _wb_os.environ.get("HF_HOME") or _wb_os.path.expanduser("~/.cache/huggingface")\n    snap = _wb_os.path.join(hf_home, "hub", "models--Qwen--Qwen-Image", "snapshots")\n    if _wb_os.path.isdir(snap):\n        for s in sorted(_wb_os.listdir(snap), reverse=True):\n            p = _wb_os.path.join(snap, s, "vae")\n            if _wb_k2_is_vae_dir(p):\n                d = _wb_k2_read_cache(); d["vae"] = p; _wb_k2_write_cache(d)\n                return p\n    return ""\n\n\ndef _wb_k2_resolve_local_te(te_path):\n    if te_path and _wb_os.path.isdir(te_path):\n        return te_path\n    local = _wb_k2_find_local_te()\n    if local:\n        print(f"[WB自动换源] 文本编码器优先使用本地目录：{local}", flush=True)\n        return local\n    return te_path\n\n\ndef _wb_k2_resolve_local_vae(vae_path):\n    if vae_path and _wb_os.path.isdir(vae_path):\n        return vae_path\n    local = _wb_k2_find_local_vae()\n    if local:\n        print(f"[WB自动换源] VAE 优先使用本地目录：{local}", flush=True)\n        return local\n    return vae_path\n\n\ndef _wb_k2_http_download(urls, dest):\n    import urllib.error\n    import urllib.request\n    part = dest + ".part"\n    errors = []\n    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 禁用系统代理，避免本地代理导致 502\n    for label, url in urls:\n        offset = 0\n        resp = None\n        try:\n            headers = {"User-Agent": "Mozilla/5.0"}\n            if ("huggingface.co" in url or "hf-mirror.com" in url) and HF_TOKEN:\n                headers["Authorization"] = f"Bearer {HF_TOKEN}"\n            if _wb_os.path.isfile(part) and _wb_os.path.getsize(part) > 0:\n                offset = _wb_os.path.getsize(part)\n                headers["Range"] = f"bytes={offset}-"\n            print(f"[WB自动换源] 本地未找到主权重，尝试从 {label} 下载：{url}", flush=True)\n            req = urllib.request.Request(url, headers=headers, method="GET")\n            resp = opener.open(req, timeout=40)\n            status = getattr(resp, "status", None) or resp.getcode()\n            if status not in (200, 206):\n                resp.close()\n                errors.append(f"{label} HTTP {status}")\n                print(f"[WB自动换源] {label} 不可用（HTTP {status}），自动切换下一个源...", flush=True)\n                continue\n            if offset and status == 200:\n                offset = 0  # 服务端不支持 Range，重写\n            mode = "ab" if (offset and status == 206) else "wb"\n            try:\n                clen = int(resp.headers.get("Content-Length") or 0)\n            except Exception:\n                clen = 0\n            expected = (offset + clen) if clen > 0 else 0\n            got = offset\n            last_log = _wb_time.time()\n            with open(part, mode) as f:\n                while True:\n                    chunk = resp.read(4 * 1024 * 1024)\n                    if not chunk:\n                        break\n                    f.write(chunk)\n                    got += len(chunk)\n                    now = _wb_time.time()\n                    if now - last_log >= 8:\n                        print(f"[WB自动换源] {label} 下载中：{got / 1024 / 1024 / 1024:.2f} GB", flush=True)\n                        last_log = now\n            resp.close()\n            resp = None\n            if expected and got != expected:\n                raise RuntimeError(f"文件大小不完整 {got}/{expected}")\n            if got < _wb_k2_min_bytes():\n                raise RuntimeError(f"下载文件过小（{got} 字节），非有效主权重")\n            _wb_os.makedirs(_wb_os.path.dirname(dest), exist_ok=True)\n            _wb_os.replace(part, dest)\n            d = _wb_k2_read_cache(); d["base"] = dest; _wb_k2_write_cache(d)\n            print(f"[WB自动换源] 已从 {label} 下载完成并落盘到本地：{dest}，后续任务直接读本地文件", flush=True)\n            return dest\n        except urllib.error.HTTPError as e:\n            try:\n                if resp is not None:\n                    resp.close()\n            except Exception:\n                pass\n            errors.append(f"{label} HTTP {e.code}")\n            print(f"[WB自动换源] {label} 不可用（HTTP {e.code}），自动切换下一个源...", flush=True)\n            continue\n        except Exception as e:\n            try:\n                if resp is not None:\n                    resp.close()\n            except Exception:\n                pass\n            errors.append(f"{label} 失败：{str(e)[:160]}")\n            print(f"[WB自动换源] {label} 异常：{str(e)[:160]}，自动切换下一个源...", flush=True)\n            continue\n    raise RuntimeError("Krea2 主权重自动换源下载全部失败（本地无权重）：" + " | ".join(errors))\n\n\ndef _wb_k2_ensure_local_mmdit(name_or_path, filename):\n    nop = name_or_path or ""\n    if _wb_os.path.isdir(nop):\n        return nop\n    if nop.endswith(".safetensors") and _wb_os.path.isfile(nop):\n        return nop\n    # 本地优先：即使配置里写的是受限仓库 ID（如网页默认 krea/Krea-2-Raw），先找本地权重直接读\n    local = _wb_k2_find_local_base()\n    if local:\n        print(f"[WB自动换源] 配置为 {nop}，本地已存在 Krea2 权重，直接使用本地文件（跳过受限仓库下载）：{local}", flush=True)\n        return local\n    # 本地没有：自动换源下载（ModelScope 免授权 → hf-mirror 带 Token → HuggingFace 官方带 Token）\n    repo_id = nop if "/" in nop and not nop.startswith("http") and not nop.startswith("/") else "krea/Krea-2-Raw"\n    fname = filename or (repo_id.split("/")[-1].split("-")[-1].lower() + ".safetensors")\n    mroots = _wb_k2_models_roots()\n    dest_dir = _wb_os.path.join(mroots[0] if mroots else _wb_os.path.join(_WB_AITK_DIR, "models"), "krea2_raw_bf16")\n    try:\n        _wb_os.makedirs(dest_dir, exist_ok=True)\n        test_p = _wb_os.path.join(dest_dir, ".wb_w_test")\n        with open(test_p, "w") as f:\n            f.write("1")\n        _wb_os.remove(test_p)\n    except Exception:\n        dest_dir = _wb_os.path.join(_WB_AITK_DIR, "models", "krea2_raw_bf16")\n    dest = _wb_os.path.join(dest_dir, "krea2_raw_bf16.safetensors")\n    ms_base = _wb_os.environ.get("WB_KREA2_MS_BASE") or "https://www.modelscope.cn"\n    hfm_base = _wb_os.environ.get("WB_KREA2_HFM_BASE") or "https://hf-mirror.com"\n    hf_base = _wb_os.environ.get("WB_KREA2_HF_BASE") or "https://huggingface.co"\n    urls = [\n        ("ModelScope（免授权）", f"{ms_base.rstrip(\'/\')}/models/{repo_id}/resolve/master/{fname}"),\n        ("hf-mirror 镜像", f"{hfm_base.rstrip(\'/\')}/{repo_id}/resolve/main/{fname}"),\n        ("HuggingFace 官方", f"{hf_base.rstrip(\'/\')}/{repo_id}/resolve/main/{fname}"),\n    ]\n    return _wb_k2_http_download(urls, dest)\n# [WB-KREA2-AUTOFIX-END]\n'
+
+
+def apply_krea2_py_patch(aitk_dir, block_code):
+    """把本地优先 + 自动换源补丁幂等注入 krea2.py（自动备份、语法编译校验后才落盘）。"""
+    import re
+    import shutil
+    aitk_dir = aitk_dir.rstrip("/")
+    kp = os.path.join(aitk_dir, "extensions_built_in", "diffusion_models", "krea2", "krea2.py")
+    if not os.path.isfile(kp):
+        return {"patched_py": False, "reason": f"未找到 {kp}"}
+    try:
+        src = open(kp, encoding="utf-8").read()
+        orig = src
+        block = block_code.strip("\n") + "\n\n\n"
+        pat = re.compile(r"# \[WB-KREA2-AUTOFIX-BEGIN\].*?# \[WB-KREA2-AUTOFIX-END\]\n*", re.S)
+        if pat.search(src):
+            src = pat.sub(lambda _: block, src, count=1)
+        else:
+            idx = src.find("def _load_mmdit_state_dict(")
+            if idx < 0:
+                return {"patched_py": False, "reason": "krea2.py 中未找到 _load_mmdit_state_dict 函数"}
+            src = src[:idx] + block + src[idx:]
+
+        hook1 = "    name_or_path = _wb_k2_ensure_local_mmdit(name_or_path, filename)  # [WB-KREA2-AUTOFIX]\n"
+        anchor1 = "    if name_or_path.endswith(\".safetensors\") and os.path.isfile(name_or_path):"
+        if "# [WB-KREA2-AUTOFIX]\n" not in src.split("def _load_mmdit_state_dict(")[-1][:600] and anchor1 in src:
+            src = src.replace(anchor1, hook1 + anchor1, 1)
+
+        anchor2 = '        te_path = self.model_config.model_kwargs.get("text_encoder_path", QWEN3_VL_PATH)\n'
+        hook2 = '        te_path = _wb_k2_resolve_local_te(te_path)  # [WB-KREA2-AUTOFIX]\n'
+        if hook2.strip() not in src and anchor2 in src:
+            src = src.replace(anchor2, anchor2 + hook2, 1)
+
+        anchor3 = '        vae_path = self.model_config.model_kwargs.get("vae_path", QWEN_IMAGE_VAE_PATH)\n'
+        hook3 = '        vae_path = _wb_k2_resolve_local_vae(vae_path)  # [WB-KREA2-AUTOFIX]\n'
+        if hook3.strip() not in src and anchor3 in src:
+            src = src.replace(anchor3, anchor3 + hook3, 1)
+
+        compile(src, kp, "exec")
+        if src == orig:
+            return {"patched_py": True, "py_file": kp, "already": True}
+        bak_orig = kp + ".bak_wb_orig"
+        if not os.path.isfile(bak_orig):
+            shutil.copy2(kp, bak_orig)
+        shutil.copy2(kp, kp + ".bak_wb")
+        tmp_p = kp + ".wb_tmp"
+        with open(tmp_p, "w", encoding="utf-8", newline="\n") as f:
+            f.write(src)
+        try:
+            shutil.copymode(kp, tmp_p)
+        except Exception:
+            pass
+        os.replace(tmp_p, kp)
+        return {"patched_py": True, "py_file": kp, "changed": True}
+    except Exception as e:
+        return {"patched_py": False, "reason": str(e)[:200]}
+
+
+def main():
+    global MIN_BYTES
+    cfg = json.loads(sys.argv[1])
+    MIN_BYTES = int(cfg.get("min_weight_bytes") or DEFAULT_MIN_WEIGHT)
+    aitk_dir = cfg["aitk_dir"].rstrip("/")
+    config_dir = cfg["config_dir"].rstrip("/")
+    port = int(cfg.get("port") or 8675)
+    hf_token = (cfg.get("hf_token") or "").strip()
+    hf_home = cfg.get("hf_cache") or os.path.join(config_dir, "hf_cache")
+    explicit_base = cfg.get("explicit_base") or ""
+    explicit_te = cfg.get("explicit_te") or ""
+    explicit_vae = cfg.get("explicit_vae") or ""
+    preset_k = cfg.get("preset_krea2") or {}
+    models_root = cfg.get("models_root") or os.path.join(aitk_dir, "models")
+    extra_dirs = cfg.get("search_dirs") or []
+
+    # 1. 寻找本地 Krea2 Raw 权重
+    base_candidates = [
+        explicit_base,
+        preset_k.get("base_model") or "",
+        os.path.join(models_root, "krea2_raw_bf16", "krea2_raw_bf16.safetensors"),
+        os.path.join(aitk_dir, "models", "krea2_raw_bf16", "krea2_raw_bf16.safetensors"),
+        "/root/models/krea2_raw_bf16/krea2_raw_bf16.safetensors",
+    ] + search_hf_cache_dirs(hf_home, "models--krea--Krea-2-Raw", lambda p: True)
+    # 上面 HF cache 目录返回的是目录，展开其中的 .safetensors
+    expanded = []
+    for c in base_candidates:
+        if c and os.path.isdir(c):
+            for fn in sorted(os.listdir(c)):
+                expanded.append(os.path.join(c, fn))
+        else:
+            expanded.append(c)
+    base = ""
+    for c in expanded:
+        if is_real_weight(c):
+            base = c
+            break
+    if not base:
+        base = search_file(
+            [models_root, aitk_dir + "/models", hf_home] + extra_dirs,
+            lambda f: f.endswith(".safetensors") and not f.endswith(".part") and (
+                "krea2" in f.lower() and "raw" in f.lower() or f.lower() == "raw.safetensors"
+            ),
+        )
+
+    # 2. 寻找本地 Qwen3-VL 文本编码器与 Qwen-Image VAE（可选；未找到时保留公开仓库自动下载）
+    te_dir = ""
+    te_candidates = [
+        explicit_te, preset_k.get("te_path") or "",
+        os.path.join(models_root, "krea2_raw_bf16", "qwen3vl"),
+        os.path.join(aitk_dir, "models", "krea2_raw_bf16", "qwen3vl"),
+    ] + search_hf_cache_dirs(hf_home, "models--Qwen--Qwen3-VL-4B-Instruct", is_local_te)
+    for c in te_candidates:
+        if is_local_te(c):
+            te_dir = c.rstrip("/")
+            break
+
+    vae_dir = ""
+    vae_candidates = [
+        explicit_vae, preset_k.get("vae_path") or "",
+        os.path.join(models_root, "krea2_raw_bf16", "qwen_image", "vae"),
+        os.path.join(aitk_dir, "models", "krea2_raw_bf16", "qwen_image", "vae"),
+    ] + search_hf_cache_dirs(hf_home, "models--Qwen--Qwen-Image", is_local_vae)
+    for c in vae_candidates:
+        if is_local_vae(c):
+            vae_dir = c.rstrip("/")
+            break
+
+    # 0. 始终安装训练进程运行时补丁（本地优先 + 自动换源下载），不受网页表单回写影响
+    py_patch_info = apply_krea2_py_patch(aitk_dir, _KREA2_PY_BLOCK)
+    if base or te_dir or vae_dir:
+        cache_p = os.path.join(aitk_dir, ".wb_krea2_local_cache.json")
+        cd = {}
+        try:
+            if os.path.isfile(cache_p):
+                cd = json.load(open(cache_p, encoding="utf-8")) or {}
+        except Exception:
+            cd = {}
+        if base:
+            cd["base"] = base
+        if te_dir:
+            cd["te"] = te_dir
+        if vae_dir:
+            cd["vae"] = vae_dir
+        try:
+            with open(cache_p, "w", encoding="utf-8") as f:
+                json.dump(cd, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    # 3. 同步 model_bindings.json（本地权重存在时）
+    if base:
+        bpath = os.path.join(config_dir, "model_bindings.json")
+        b = {}
+        if os.path.isfile(bpath):
+            try:
+                b = json.load(open(bpath, encoding="utf-8")) or {}
+            except Exception:
+                b = {}
+        bk = b.get("krea2") if isinstance(b.get("krea2"), dict) else {}
+        bk.update({"base_model": base})
+        if te_dir:
+            bk["te_path"] = te_dir
+        if vae_dir:
+            bk["vae_path"] = vae_dir
+        bk.setdefault("output_dir", cfg.get("output_dir") or f"{models_root.rstrip('/')}/../outputs/krea2_lora")
+        b["krea2"] = bk
+        try:
+            os.makedirs(config_dir, exist_ok=True)
+            with open(bpath, "w", encoding="utf-8") as f:
+                json.dump(b, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    # 4. 写入/同步 HF_TOKEN 到 AI Toolkit Settings 表与运行中的 API
+    db_path = os.path.join(aitk_dir, "aitk_db.db")
+    db_found = os.path.isfile(db_path)
+    hf_token_saved = False
+    hf_api_saved = False
+    fixed_jobs = []
+    skipped_jobs = []
+    backup_path = ""
+    db_err = ""
+    job_files_fixed = []
+
+    def _is_gated_krea_ref(nop):
+        s = (nop or "").strip().lower()
+        if "krea-2-raw" not in s or "turbo" in s:
+            return False
+        # 已是存在的本地文件路径则不改动
+        if nop.strip().startswith("/") and os.path.isfile(nop.strip()):
+            return False
+        return True
+
+    if db_found:
+        con = None
+        try:
+            con = sqlite3.connect(db_path, timeout=10)
+            try:
+                r_tf = con.execute("SELECT value FROM Settings WHERE key='TRAINING_FOLDER'").fetchone()
+                training_root = (r_tf[0] if r_tf and r_tf[0] else "") or os.path.join(aitk_dir, "output")
+            except Exception:
+                training_root = os.path.join(aitk_dir, "output")
+            if hf_token:
+                cur = con.execute("UPDATE Settings SET value=? WHERE key='HF_TOKEN'", (hf_token,))
+                if cur.rowcount == 0:
+                    con.execute("INSERT INTO Settings (key, value) VALUES ('HF_TOKEN', ?)", (hf_token,))
+                con.commit()
+                hf_token_saved = True
+
+            if base:
+                rows = con.execute("SELECT id, name, job_config FROM Job").fetchall()
+                updates = []
+                for jid, jname, jconf in rows:
+                    if not jconf or "krea" not in jconf.lower():
+                        continue
+                    try:
+                        obj = json.loads(jconf)
+                    except Exception:
+                        skipped_jobs.append({"name": jname, "reason": "job_config 不是合法 JSON"})
+                        continue
+                    cfg_obj = obj.get("config") if isinstance(obj, dict) and isinstance(obj.get("config"), dict) else obj
+                    procs = cfg_obj.get("process") if isinstance(cfg_obj, dict) else None
+                    if not isinstance(procs, list):
+                        continue
+                    changed = False
+                    for proc in procs:
+                        if not isinstance(proc, dict):
+                            continue
+                        m = proc.get("model")
+                        if not isinstance(m, dict):
+                            continue
+                        nop = str(m.get("name_or_path") or "")
+                        arch = str(m.get("arch") or "").lower()
+                        if not (_is_gated_krea_ref(nop) or (arch.startswith("krea2") and nop and not os.path.exists(nop) and "turbo" not in nop.lower())):
+                            continue
+                        m["name_or_path"] = base
+                        mk = m.get("model_kwargs") if isinstance(m.get("model_kwargs"), dict) else {}
+                        if te_dir:
+                            mk["text_encoder_path"] = te_dir
+                            if "te_name_or_path" in m:
+                                m["te_name_or_path"] = te_dir
+                        if vae_dir:
+                            mk["vae_path"] = vae_dir
+                            if "vae_path" in m:
+                                m["vae_path"] = vae_dir
+                        m["model_kwargs"] = mk
+                        changed = True
+                    if changed:
+                        updates.append((json.dumps(obj, ensure_ascii=False), jid))
+                        fixed_jobs.append({"id": jid, "name": jname})
+                    elif "Krea-2-Raw" in jconf:
+                        skipped_jobs.append({"name": jname, "reason": "未匹配到需要替换的受限引用"})
+                if updates:
+                    backup_path = f"{db_path}.bak_wb_{time.strftime('%Y%m%d_%H%M%S')}"
+                    con.commit()
+                    con.close()
+                    con = None
+                    shutil.copy2(db_path, backup_path)
+                    con = sqlite3.connect(db_path, timeout=15)
+                    for new_conf, jid in updates:
+                        con.execute("UPDATE Job SET job_config=? WHERE id=?", (new_conf, jid))
+                    con.commit()
+                # 同步改写已落盘的 .job_config.json（若存在），避免残留磁盘旧配置
+                if os.path.isdir(training_root):
+                    for root_dir, dirnames, fnames in os.walk(training_root):
+                        rel_d = os.path.relpath(root_dir, training_root)
+                        if rel_d != "." and rel_d.count(os.sep) >= 2:
+                            dirnames[:] = []
+                        if ".job_config.json" not in fnames:
+                            continue
+                        jp = os.path.join(root_dir, ".job_config.json")
+                        try:
+                            obj2 = json.load(open(jp, encoding="utf-8"))
+                            ch2 = False
+                            for pr in (obj2.get("config", {}).get("process", []) if isinstance(obj2, dict) else []):
+                                m2 = pr.get("model") if isinstance(pr, dict) else None
+                                if not isinstance(m2, dict):
+                                    continue
+                                nop2 = str(m2.get("name_or_path") or "")
+                                arch2 = str(m2.get("arch") or "").lower()
+                                if _is_gated_krea_ref(nop2) or (arch2.startswith("krea2") and nop2 and not os.path.exists(nop2) and "turbo" not in nop2.lower()):
+                                    m2["name_or_path"] = base
+                                    mk2 = m2.get("model_kwargs") if isinstance(m2.get("model_kwargs"), dict) else {}
+                                    if te_dir:
+                                        mk2["text_encoder_path"] = te_dir
+                                    if vae_dir:
+                                        mk2["vae_path"] = vae_dir
+                                    m2["model_kwargs"] = mk2
+                                    ch2 = True
+                            if ch2:
+                                tmp_jp = jp + ".wb_tmp"
+                                with open(tmp_jp, "w", encoding="utf-8") as f:
+                                    json.dump(obj2, f, ensure_ascii=False, indent=2)
+                                os.replace(tmp_jp, jp)
+                                job_files_fixed.append(jp)
+                        except Exception:
+                            pass
+            con.close()
+            con = None
+        except Exception as e:
+            db_err = str(e)[:200]
+            try:
+                if con is not None:
+                    con.close()
+            except Exception:
+                pass
+
+    # 在线调用 /api/settings 让 WebUI 清掉缓存并立即生效
+    if hf_token_saved:
+        def http_json(url, method="GET", body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(url, data=data, method=method,
+                                         headers={"Content-Type": "application/json"} if data else {})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                return json.loads(r.read().decode("utf-8"))
+        try:
+            st = http_json(f"http://127.0.0.1:{port}/api/settings")
+            body = {
+                "HF_TOKEN": hf_token,
+                "TRAINING_FOLDER": st.get("TRAINING_FOLDER") or os.path.join(aitk_dir, "output"),
+                "DATASETS_FOLDER": st.get("DATASETS_FOLDER") or os.path.join(aitk_dir, "datasets"),
+                "MODELS_PATH": st.get("MODELS_PATH") or models_root,
+            }
+            http_json(f"http://127.0.0.1:{port}/api/settings", method="POST", body=body)
+            hf_api_saved = True
+        except Exception:
+            pass
+
+    ok = bool(base and db_found) if fixed_jobs else bool(base)
+    msg_parts = []
+    if base:
+        msg_parts.append(f"已定位本地 Krea2 权重：{base}")
+    else:
+        msg_parts.append("远端暂未找到本地 Krea2-Raw 主权重；已开启训练运行时自动换源（下次启动任务若本地仍无权重，自动从 ModelScope 免授权源下载，失败再切 hf-mirror/官方）")
+    if fixed_jobs:
+        msg_parts.append(f"已把 {len(fixed_jobs)} 个 AI Toolkit 任务改绑本地底模（原库已备份）")
+    if py_patch_info.get("patched_py"):
+        msg_parts.append("训练层本地优先+自动换源补丁已生效（网页表单填受限仓库ID也不会再 403）")
+    elif base and not db_found:
+        msg_parts.append(f"未找到 AI Toolkit 数据库 {db_path}（如果 AI Toolkit 尚未初始化数据库，启动一次 WebUI 后再点修复）")
+    elif base and db_found:
+        msg_parts.append("AI Toolkit 数据库中未检测到引用 Krea-2-Raw 受限仓库的任务")
+    if te_dir:
+        msg_parts.append("文本编码器已指向本地目录")
+    if vae_dir:
+        msg_parts.append("VAE 已指向本地目录")
+    if hf_token_saved:
+        msg_parts.append("HF Token 已写入 AI Toolkit 设置" + ("并即时生效" if hf_api_saved else "（重启 WebUI 后生效）"))
+
+    res = {
+        "ok": ok,
+        "has_local_weight": bool(base),
+        "base_model": base,
+        "te_path": te_dir,
+        "vae_path": vae_dir,
+        "db_found": db_found,
+        "fixed_jobs": fixed_jobs,
+        "fixed_count": len(fixed_jobs),
+        "job_files_fixed": len(job_files_fixed),
+        "runtime_patch": py_patch_info,
+        "skipped_jobs": skipped_jobs,
+        "backup_path": backup_path,
+        "hf_token_saved": hf_token_saved,
+        "hf_api_saved": hf_api_saved,
+        "db_err": db_err,
+        "message": "；".join(msg_parts),
+    }
+    print("__KREA2_FIX__" + json.dumps(res, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def fix_krea2_jobs(s, entry: Optional[dict] = None, hf_token: str = "",
+                   base_model: str = "", te_path: str = "", vae_path: str = "") -> dict:
+    """查找本地 Krea2 权重并把 AI Toolkit 数据库中指向受限仓库 krea/Krea-2-Raw 的任务改为本地文件路径。"""
+    p = _profile(s)
+    if entry is None:
+        entry = get_danlu(s, "aitoolkit")
+    preset_k = {}
+    try:
+        if tr is not None and hasattr(tr, "_presets"):
+            preset_k = (tr._presets(s) or {}).get("krea2") or {}
+    except Exception:
+        preset_k = {}
+    models_root = _actual_models_dir(s, entry)
+    search_dirs = [
+        models_root,
+        entry.get("dir") or "",
+        f"{entry.get('dir', '')}/models",
+        p.get("akiba_models") or "",
+        p.get("data_root") or "",
+        p.get("home") or "",
+        f"{p.get('hf_cache', '')}",
+    ]
+    search_dirs.append(f"{p.get('home', '/root')}/.cache/huggingface")
+    cfg = {
+        "aitk_dir": entry["dir"],
+        "config_dir": p["config_dir"],
+        "port": int(entry.get("port") or 8675),
+        "hf_cache": p.get("hf_cache") or "",
+        "hf_token": (hf_token or "").strip(),
+        "explicit_base": base_model or "",
+        "explicit_te": te_path or "",
+        "explicit_vae": vae_path or "",
+        "preset_krea2": preset_k,
+        "models_root": models_root,
+        "output_dir": f"{p['outputs_dir']}/krea2_lora",
+        "search_dirs": list(dict.fromkeys(x for x in search_dirs if x)),
+    }
+    script_p = f"{p['danlu_root']}/bin/fix_krea2_jobs.py"
+    _write_remote_text(s, script_p, _KREA2_FIX_SCRIPT, mode="644")
+    _, out, err = _run(s, f"python3 {_q(script_p)} {_q(json.dumps(cfg, ensure_ascii=False))}", timeout=90)
+    marker = "__KREA2_FIX__"
+    if marker in out:
+        try:
+            return json.loads(out[out.rfind(marker) + len(marker):].strip().splitlines()[0])
+        except Exception as e:
+            return {"ok": False, "message": f"修复结果解析失败：{e}"}
+    return {"ok": False, "message": (err or out or "远端执行修复脚本失败")[:200]}
 
 
 def create_desktop_icons(s) -> dict:
@@ -1864,19 +2459,23 @@ def list_danlus_live(s, forward: bool = True) -> list[dict]:
     # 远端批量脚本：检查目录非空、HTTP 状态、模型文件数、kohya 引擎状态
     check_py = r'''
 import os, sys, json, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 ports = json.loads(sys.argv[1])
 dirs = json.loads(sys.argv[2])
 models = json.loads(sys.argv[3])
 out = {}
 codes = {}
-for pt in ports:
-    if not pt or pt in codes: continue
+def _probe(pt):
     try:
-        r = urllib.request.urlopen(f"http://127.0.0.1:{pt}/", timeout=2)
-        codes[str(pt)] = r.status
+        with urllib.request.urlopen(f"http://127.0.0.1:{pt}/", timeout=1.2) as r:
+            return str(pt), int(r.status)
     except Exception as e:
-        code = getattr(e, "code", 0) or 0
-        codes[str(pt)] = code
+        return str(pt), int(getattr(e, "code", 0) or 0)
+todo = sorted({p for p in ports if p})
+if todo:
+    with ThreadPoolExecutor(max_workers=min(8, len(todo))) as ex:
+        for k, v in ex.map(_probe, todo):
+            codes[k] = v
 for d in dirs:
     d = d.rstrip("/")
     non_empty = False
@@ -1930,13 +2529,13 @@ print("__LIVE_JSON__" + json.dumps({"codes": codes, "dirs": out, "models": mc}, 
                 item["local_url"] = tr.ensure_forward(s, port, int(d.get("local_port") or 19200))
             except Exception:
                 item["local_url"] = ""
-        # 训练预设是否可用（对应内置预设）
+        # 训练预设是否可用
         presets = []
         if installed:
             if d.get("kind") == "aitoolkit":
-                presets = ["moss", "krea2"]
+                presets = d.get("presets") or ["moss", "krea2"]
             elif d.get("kind") == "akiba":
-                presets = ["anima"]
+                presets = d.get("presets") or ["anima"]
         item["presets"] = presets
         item["recommended_models"] = d.get("recommended_models") or (["moss", "krea2"] if d.get("kind") == "aitoolkit" else (["anima"] if d.get("kind") == "akiba" else []))
         # 确保有快捷方式（未拉取但已注册的丹炉也有基础图标）

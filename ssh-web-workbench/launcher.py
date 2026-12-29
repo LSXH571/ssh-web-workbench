@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_ID = "ssh-web-workbench"
-APP_VERSION = "3.0.3"  # 与 server.py 中的 APP_VERSION 保持一致
+APP_VERSION = "1.0.1"  # 与 server.py 中的 APP_VERSION 保持一致
 FROZEN = bool(getattr(sys, "frozen", False))
 
 # 资源目录（前端 web/ 所在位置）。exe 运行时为 PyInstaller 的 _MEIPASS 解包目录

@@ -35,7 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 APP_ID = "ssh-web-workbench"
-APP_VERSION = "3.0.3"  # 与 launcher.py 中的 APP_VERSION 保持一致
+APP_VERSION = "1.0.1"  # 与 launcher.py 中的 APP_VERSION 保持一致
 
 FROZEN = bool(getattr(sys, "frozen", False))
 # 资源目录：前端静态文件所在位置。打包为 exe 后位于 PyInstaller 的 _MEIPASS 临时解包目录
@@ -454,8 +454,9 @@ def tune_transport(t) -> None:
     except Exception:
         pass
     try:
-        t.default_window_size = 32 * 1024 * 1024
-        t.default_max_packet_size = 262144
+        # 4MB 窗口兼顾 SFTP 吞吐与单通道内存占用，避免多通道并发时内存膨胀
+        t.default_window_size = 4 * 1024 * 1024
+        t.default_max_packet_size = 65536
     except Exception:
         pass
 
@@ -470,7 +471,14 @@ class Session:
         self.client = client
         self.password = password  # 仅内存保存, 用于 sudo 部署桌面环境与断线自动重连
         self.pkey = pkey
+        # 锁规约（严禁违反）：s.lock 只用于内存字段读写（微秒级），绝不在其中执行网络 I/O、
+        # 也不在其中获取 reconnect_lock；reconnect_lock 只在重连函数外层持有，且内部拿 s.lock 只做赋值。
+        # 这样从根上杜绝 reconnect_lock -> s.lock 与 s.lock -> reconnect_lock 的 AB-BA 永久死锁。
         self.lock = threading.RLock()
+        self.reconnect_lock = threading.Lock()
+        # 单连接最多同时跑 4 个 exec 命令，给内嵌 WebUI 隧道 / 终端 / SFTP 留出通道余量（OpenSSH 默认 MaxSessions=10）
+        self.cmd_sem = threading.BoundedSemaphore(4)
+        self.epoch = 0
         self._sftp: Optional[paramiko.SFTPClient] = None
         self.term_channel: Optional[paramiko.Channel] = None
         self.created = time.time()
@@ -485,55 +493,77 @@ class Session:
             return False
 
     def sftp(self) -> paramiko.SFTPClient:
-        """获取共享的 SFTP 客户端：断线先重连，通道失效自动重建并重试一次。"""
-        with self.lock:
-            last_exc: Exception | None = None
-            for attempt in range(2):
-                try:
-                    if not self.is_alive() and (self.password or self.pkey is not None):
-                        _reconnect_session(self)
-                    if self._sftp is not None:
-                        ch = self._sftp.get_channel()
-                        if ch is None or ch.closed:
-                            try:
-                                self._sftp.close()
-                            except Exception:
-                                pass
-                            self._sftp = None
-                    if self._sftp is None:
-                        self._sftp = self.client.open_sftp()
-                    return self._sftp
-                except HTTPException:
-                    raise
-                except Exception as e:  # noqa: BLE001
-                    last_exc = e
-                    self._sftp = None
-                    if attempt == 0 and (self.password or self.pkey is not None):
-                        try:
-                            _reconnect_session(self, force=True)
-                            continue
-                        except Exception as re_exc:  # noqa: BLE001
-                            last_exc = re_exc
-                            break
-                    break
-            raise HTTPException(409, f"SFTP 通道不可用：{last_exc}")
+        """获取共享的轻量 SFTP 客户端（仅用于 stat/listdir 等小请求；大文件请用 open_sftp() 独立通道）。
 
-    def open_sftp(self) -> paramiko.SFTPClient:
-        """返回独立的 SFTP 客户端（调用方负责 close()），打开前确保连接已重连、失败时强制重连重试一次。"""
+        无锁读取快照 -> 锁外建通道（通道超时 25s）-> 微秒级加锁安装指针，杜绝锁内网络阻塞和锁顺序死锁。
+        """
+        cur = self._sftp
+        if cur is not None:
+            ch = cur.get_channel()
+            if ch is not None and not ch.closed:
+                try:
+                    if ch.gettimeout() is None:
+                        ch.settimeout(25.0)
+                except Exception:
+                    pass
+                return cur
+        client = self.client
+        if not self.is_alive() and (self.password or self.pkey is not None):
+            _reconnect_session(self)
+        cand = None
         last_exc: Exception | None = None
         for attempt in range(2):
             try:
-                with self.lock:
-                    if not self.is_alive() and (self.password or self.pkey is not None):
-                        _reconnect_session(self)
-                    return self.client.open_sftp()
-            except HTTPException:
-                raise
+                client = self.client
+                cand = client.open_sftp()
+                try:
+                    cand.get_channel().settimeout(25.0)
+                except Exception:
+                    pass
+                break
+            except Exception as e:  # noqa: BLE001
+                last_exc = e
+                cand = None
+                if attempt == 0 and (self.password or self.pkey is not None):
+                    _reconnect_session(self, expected_client=client)
+                    continue
+                break
+        if cand is None:
+            raise HTTPException(409, f"SFTP 通道不可用：{last_exc}")
+        with self.lock:
+            existing = self._sftp
+            if existing is None or existing.get_channel() is None or existing.get_channel().closed:
+                self._sftp = cand
+                chosen = cand
+            else:
+                chosen = existing
+        if chosen is not cand:
+            try:
+                cand.close()
+            except Exception:
+                pass
+        return chosen
+
+    def open_sftp(self, timeout: float = 30.0) -> paramiko.SFTPClient:
+        """返回独立的 SFTP 客户端（调用方必须在 finally 中 close()），自带通道超时防永久阻塞。"""
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            client = self.client
+            try:
+                if not self.is_alive() and (self.password or self.pkey is not None):
+                    _reconnect_session(self)
+                    client = self.client
+                sftp = client.open_sftp()
+                try:
+                    sftp.get_channel().settimeout(float(timeout))
+                except Exception:
+                    pass
+                return sftp
             except Exception as e:  # noqa: BLE001
                 last_exc = e
                 if attempt == 0 and (self.password or self.pkey is not None):
                     try:
-                        _reconnect_session(self, force=True)
+                        _reconnect_session(self, expected_client=client)
                         continue
                     except Exception as re_exc:  # noqa: BLE001
                         last_exc = re_exc
@@ -541,9 +571,16 @@ class Session:
         raise HTTPException(409, f"SFTP 连接失败：{last_exc}")
 
     def close(self):
+        old_sftp = None
+        with self.lock:
+            old_sftp = self._sftp
+            self._sftp = None
         try:
-            if self._sftp:
-                self._sftp.close()
+            if old_sftp:
+                ch = old_sftp.get_channel()
+                if ch is not None:
+                    ch.settimeout(3.0)
+                old_sftp.close()
         except Exception:
             pass
         try:
@@ -578,50 +615,62 @@ SESSIONS: dict[str, Session] = {}
 SESSIONS_LOCK = threading.Lock()
 
 
-def _reconnect_session(s: Session, force: bool = False) -> None:
-    """在持锁状态下重建 SSH Transport，并热替换端口转发器与 SFTP 缓存。force=True 时即使通道看似活跃也强制重建。"""
-    if not force and s.is_alive():
-        return
-    if not s.password and s.pkey is None:
-        raise HTTPException(409, "SSH 连接已断开（未保存密码无法自动重连），请重新登录")
-    new_client = paramiko.SSHClient()
-    new_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    kw = dict(hostname=s.host, port=s.port, username=s.username,
-              timeout=12, banner_timeout=15, auth_timeout=15,
-              look_for_keys=False, allow_agent=False)
-    if s.pkey is not None:
-        kw["pkey"] = s.pkey
-    else:
-        kw["password"] = s.password
-    try:
-        new_client.connect(**kw)
-    except Exception as e:
+def _reconnect_session(s: Session, force: bool = False, expected_client=None) -> None:
+    """单飞重建 SSH Transport：并发请求共享同一次重连，绝不互相关掉对方刚建好的连接。
+
+    expected_client 传入调用失败时使用的 client：若期间已被其它线程换成新 client 且存活，直接复用。
+    """
+    with s.reconnect_lock:
+        if expected_client is not None and s.client is not expected_client and s.is_alive():
+            return
+        if not force and s.is_alive():
+            return
+        if not s.password and s.pkey is None:
+            raise HTTPException(409, "SSH 连接已断开（未保存密码无法自动重连），请重新登录")
+        new_client = paramiko.SSHClient()
+        new_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        kw = dict(hostname=s.host, port=s.port, username=s.username,
+                  timeout=12, banner_timeout=15, auth_timeout=15,
+                  look_for_keys=False, allow_agent=False)
+        if s.pkey is not None:
+            kw["pkey"] = s.pkey
+        else:
+            kw["password"] = s.password
         try:
-            new_client.close()
+            new_client.connect(**kw)
+        except Exception as e:
+            try:
+                new_client.close()
+            except Exception:
+                pass
+            raise HTTPException(409, f"SSH 连接已断开，自动重连失败：{e}。请点击右上角「断开」后重新连接")
+        tune_transport(new_client.get_transport())
+        with s.lock:
+            old_client = s.client
+            old_sftp = s._sftp
+            s.client = new_client
+            s._sftp = None
+            s.term_channel = None
+            s.epoch += 1
+        # 锁外关闭旧连接与旧 SFTP，避免 close 阻塞拖住 s.lock
+        try:
+            if old_sftp is not None:
+                ch = old_sftp.get_channel()
+                if ch is not None:
+                    ch.settimeout(3.0)
+                old_sftp.close()
         except Exception:
             pass
-        raise HTTPException(409, f"SSH 连接已断开，自动重连失败：{e}。请点击右上角「断开」后重新连接")
-    tune_transport(new_client.get_transport())
-    old_client = s.client
-    with s.lock:
-        s.client = new_client
-        s._sftp = None
-    try:
-        old_client.close()
-    except Exception:
-        pass
-    # 内嵌丹炉 WebUI 的本地端口转发器绑定的是旧 transport，热替换为新 transport
-    try:
-        tm = sys.modules.get("trainer")
-        if tm is not None and hasattr(tm, "_FORWARDERS"):
-            with tm._FWD_LOCK:
-                for (fsid, _rp), fwd in list(tm._FORWARDERS.items()):
-                    if fsid == s.sid:
-                        fwd.transport = new_client.get_transport()
-    except Exception:
-        pass
-    s.last_reconnect = time.time()
-    add_log("连接", "SSH 断线自动重连", f"{s.username}@{s.host}:{s.port}（keepalive 已开启）", sid=s.sid, host=s.host)
+        try:
+            old_client.close()
+        except Exception:
+            pass
+        # 注意：端口转发器拥有各自独立的专用 SSH 连接，主控制连接重连不影响正在运行的 WebUI 隧道。
+        s.last_reconnect = time.time()
+        add_log("连接", "SSH 断线自动重连", f"{s.username}@{s.host}:{s.port}（keepalive 已开启）", sid=s.sid, host=s.host)
+
+
+EXEC_OUTPUT_MAX = 32 * 1024 * 1024  # 单路输出上限 32MB，防止异常输出撑爆进程内存
 
 
 def get_session(sid: str) -> Session:
@@ -629,46 +678,125 @@ def get_session(sid: str) -> Session:
     if not s:
         raise HTTPException(404, "会话不存在或已断开")
     if not s.is_alive():
-        with s.lock:
-            if not s.is_alive():
-                _reconnect_session(s)
+        _reconnect_session(s, expected_client=s.client)
     return s
 
 
 def exec_cmd(s: Session, cmd: str, timeout: int = 15, stdin_data: str = "") -> tuple[int, str, str]:
-    """在远端执行命令, 返回 (exit_code, stdout, stderr)。连接断开或开通道失败时自动重连并重试一次。"""
-    if not s.is_alive() and (s.password or s.pkey is not None):
-        try:
-            _reconnect_session(s)
-        except HTTPException as e:
-            return -1, "", str(e.detail)
-        except Exception as e:  # noqa: BLE001
-            return -1, "", str(e)
+    """在远端执行命令（硬超时、stdout/stderr 同时排空防死锁、必关通道、并发闸门 + 单飞重连）。"""
+    try:
+        timeout_f = max(float(timeout), 1.0)
+    except Exception:
+        timeout_f = 15.0
+    # 最多 4 条并发 exec 通道；超额请求最多等 20 秒后快速失败，避免无限堆积占满线程池
+    if not s.cmd_sem.acquire(timeout=min(20.0, max(timeout_f, 5.0))):
+        return -1, "", "远端命令并发繁忙，请稍后重试"
+    try:
+        if not s.is_alive():
+            if not (s.password or s.pkey is not None):
+                return -1, "", "SSH 连接已断开"
+            try:
+                _reconnect_session(s)
+            except Exception as e:  # noqa: BLE001
+                return -1, "", str(getattr(e, "detail", e))
 
-    for attempt in range(2):
-        try:
-            stdin, stdout, stderr = s.client.exec_command(cmd, timeout=timeout, get_pty=False)
-        except (paramiko.SSHException, EOFError, OSError) as e:
-            if attempt == 0 and (s.password or s.pkey is not None):
-                try:
-                    _reconnect_session(s, force=True)
-                    continue
-                except Exception as re_exc:  # noqa: BLE001
-                    return -1, "", str(getattr(re_exc, "detail", re_exc))
-            return -1, "", str(e)
-        # 通道已建立后不再自动重试整条命令，避免非幂等命令被执行两次
-        try:
-            if stdin_data:
-                stdin.write(stdin_data)
-                stdin.flush()
-                stdin.channel.shutdown_write()
-            out = stdout.read().decode("utf-8", "ignore")
-            err = stderr.read().decode("utf-8", "ignore")
-            code = stdout.channel.recv_exit_status()
-            return code, out, err
-        except Exception as e:  # noqa
-            return -1, "", str(e)
-    return -1, "", "exec_cmd 重试耗尽"
+        for attempt in range(2):
+            client = s.client
+            t = client.get_transport()
+            if t is None or not t.is_active():
+                if attempt == 0 and (s.password or s.pkey is not None):
+                    try:
+                        _reconnect_session(s, expected_client=client)
+                        continue
+                    except Exception as re_exc:  # noqa: BLE001
+                        return -1, "", str(getattr(re_exc, "detail", re_exc))
+                return -1, "", "SSH 传输通道已断开"
+
+            chan = None
+            try:
+                chan = t.open_session(timeout=min(12.0, max(timeout_f, 3.0)))
+                # 单次 recv/send 最多阻塞 1 秒，配合就绪检查与循环截止实现硬墙钟超时
+                chan.settimeout(1.0)
+                chan.exec_command(cmd)
+                if stdin_data:
+                    payload = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else bytes(stdin_data)
+                    sent = 0
+                    stdin_deadline = time.monotonic() + min(timeout_f, 15.0)
+                    while sent < len(payload):
+                        if time.monotonic() > stdin_deadline or chan.closed:
+                            raise socket.timeout("写入 stdin 超时")
+                        try:
+                            n = chan.send(payload[sent:])
+                            sent += n if n else 0
+                            if not n:
+                                time.sleep(0.01)
+                        except socket.timeout:
+                            continue
+                    try:
+                        chan.shutdown_write()
+                    except Exception:
+                        pass
+
+                out_buf = bytearray()
+                err_buf = bytearray()
+                start = time.monotonic()
+                while True:
+                    if time.monotonic() - start > timeout_f:
+                        raise socket.timeout(f"远端命令超过 {int(timeout_f)}s 未结束，已关闭该通道")
+                    got = False
+                    while chan.recv_ready():
+                        chunk = chan.recv(32768)
+                        if not chunk:
+                            break
+                        got = True
+                        if len(out_buf) < EXEC_OUTPUT_MAX:
+                            out_buf.extend(chunk[: EXEC_OUTPUT_MAX - len(out_buf)])
+                    while chan.recv_stderr_ready():
+                        chunk = chan.recv_stderr(32768)
+                        if not chunk:
+                            break
+                        got = True
+                        if len(err_buf) < EXEC_OUTPUT_MAX:
+                            err_buf.extend(chunk[: EXEC_OUTPUT_MAX - len(err_buf)])
+                    if chan.exit_status_ready():
+                        # 退出后把残余缓冲排空，避免丢掉最后几行
+                        while chan.recv_ready():
+                            c = chan.recv(32768)
+                            if not c:
+                                break
+                            if len(out_buf) < EXEC_OUTPUT_MAX:
+                                out_buf.extend(c[: EXEC_OUTPUT_MAX - len(out_buf)])
+                        while chan.recv_stderr_ready():
+                            c = chan.recv_stderr(32768)
+                            if not c:
+                                break
+                            if len(err_buf) < EXEC_OUTPUT_MAX:
+                                err_buf.extend(c[: EXEC_OUTPUT_MAX - len(err_buf)])
+                        return int(chan.recv_exit_status()), out_buf.decode("utf-8", "ignore"), err_buf.decode("utf-8", "ignore")
+                    if chan.closed:
+                        code = int(chan.recv_exit_status()) if chan.exit_status_ready() else -1
+                        return code, out_buf.decode("utf-8", "ignore"), err_buf.decode("utf-8", "ignore")
+                    if not got:
+                        time.sleep(0.01)
+            except Exception as e:  # noqa: BLE001
+                is_timeout = isinstance(e, socket.timeout) or "超过" in str(e) and "未结束" in str(e)
+                # 只有传输确实断开才重连；MaxSessions 受限、命令超时等绝不大动干戈重建整条连接
+                if attempt == 0 and not is_timeout and not s.is_alive() and (s.password or s.pkey is not None):
+                    try:
+                        _reconnect_session(s, expected_client=client)
+                        continue
+                    except Exception as re_exc:  # noqa: BLE001
+                        return -1, "", str(getattr(re_exc, "detail", re_exc))
+                return -1, "", str(e)
+            finally:
+                if chan is not None:
+                    try:
+                        chan.close()
+                    except Exception:
+                        pass
+        return -1, "", "exec_cmd 重试耗尽"
+    finally:
+        s.cmd_sem.release()
 
 
 def exec_sudo(s: Session, cmd: str, timeout: int = 900) -> tuple[int, str, str]:
@@ -841,35 +969,57 @@ def _human_bytes(n: float) -> str:
 def api_system(sid: str, log: int = 0):
     s = get_session(sid)
     info: dict = {"host": s.host, "collected_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    # 合并为单条远端脚本执行，避免一次打开 16 个 SSH 通道
+    batch_script = (
+        'echo "=== HOST ==="; hostname 2>/dev/null || uname -n; '
+        'echo "=== OS ==="; grep -E "^(PRETTY_NAME|VERSION_ID)=" /etc/os-release 2>/dev/null | head -4; '
+        'echo "=== UNAME ==="; uname -srm 2>/dev/null; '
+        'echo "=== ARCH ==="; uname -m; '
+        'echo "=== CPU ==="; M=$(LANG=C lscpu 2>/dev/null | awk -F: \'/Model name/{gsub(/^ +/,"",$2);print $2;exit}\'); '
+        '[ -z "$M" ] && M=$(awk -F: \'/model name/{gsub(/^ +/,"",$2);print $2;exit}\' /proc/cpuinfo 2>/dev/null); echo "$M"; '
+        'nproc 2>/dev/null; cat /proc/loadavg 2>/dev/null; '
+        'echo "=== MEM ==="; free -b 2>/dev/null | awk \'NR==2{print $2" "$3" "$7}\'; '
+        'echo "=== DISK ==="; df -B1 -P -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null; '
+        'echo "=== GPU ==="; nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true; '
+        'echo "=== GPU_LSP ==="; lspci 2>/dev/null | grep -Ei "vga|3d|display" | head -4 || true; '
+        'echo "=== IP ==="; (hostname -I 2>/dev/null || ip -4 -o addr show 2>/dev/null | awk \'{print $4}\') | tr "\\n" " "; echo; '
+        'echo "=== UPTIME ==="; uptime -p 2>/dev/null || cut -d" " -f1 /proc/uptime 2>/dev/null; '
+        'echo "=== WHO ==="; whoami 2>/dev/null || true'
+    )
+    _, raw, _ = exec_cmd(s, batch_script, timeout=25)
+    sections: dict[str, list[str]] = {}
+    cur_sec = ""
+    for ln in raw.splitlines():
+        if ln.startswith("=== ") and ln.endswith("==="):
+            cur_sec = ln.strip("= ").strip()
+            sections[cur_sec] = []
+        elif cur_sec and ln.strip():
+            sections[cur_sec].append(ln.strip())
 
-    _, hostname, _ = exec_cmd(s, "hostname 2>/dev/null || uname -n")
-    info["hostname"] = hostname.strip()
+    def first(key: str) -> str:
+        vals = sections.get(key) or []
+        return vals[0] if vals else ""
 
-    _, osr, _ = exec_cmd(s, "cat /etc/os-release 2>/dev/null | grep -E '^(PRETTY_NAME|VERSION_ID)=' | head -4")
+    info["hostname"] = first("HOST")
     pretty = ""
-    for line in osr.splitlines():
+    for line in sections.get("OS") or []:
         if line.startswith("PRETTY_NAME="):
             pretty = line.split("=", 1)[1].strip().strip('"')
-    _, uname, _ = exec_cmd(s, "uname -srm 2>/dev/null")
-    info["os"] = pretty or uname.strip() or "Unknown"
-    info["kernel"] = uname.strip()
+    uname = first("UNAME")
+    info["os"] = pretty or uname or "Unknown"
+    info["kernel"] = uname
+    info["arch"] = first("ARCH")
+    cpu_lines = sections.get("CPU") or []
+    info["cpu_model"] = (cpu_lines[0] if cpu_lines else "") or "Unknown"
+    info["cpu_cores"] = int(cpu_lines[1]) if len(cpu_lines) > 1 and cpu_lines[1].isdigit() else 0
+    parts = cpu_lines[2].split() if len(cpu_lines) > 2 else []
+    try:
+        info["load"] = [float(x) for x in parts[:3]] if len(parts) >= 3 else []
+    except ValueError:
+        info["load"] = []
 
-    _, arch, _ = exec_cmd(s, "uname -m")
-    info["arch"] = arch.strip()
-
-    _, cpu_model, _ = exec_cmd(s, "LANG=C lscpu 2>/dev/null | awk -F: '/Model name/{gsub(/^ +/,\"\",$2);print $2;exit}'")
-    if not cpu_model.strip():
-        _, cpu_model, _ = exec_cmd(s, "awk -F: '/model name/{gsub(/^ +/,\"\",$2);print $2;exit}' /proc/cpuinfo")
-    info["cpu_model"] = cpu_model.strip() or "Unknown"
-    _, nproc, _ = exec_cmd(s, "nproc 2>/dev/null")
-    info["cpu_cores"] = int(nproc.strip()) if nproc.strip().isdigit() else 0
-    _, loadavg, _ = exec_cmd(s, "cat /proc/loadavg")
-    parts = loadavg.split()
-    info["load"] = [float(x) for x in parts[:3]] if len(parts) >= 3 else []
-
-    _, mem, _ = exec_cmd(s, "free -b 2>/dev/null | awk 'NR==2{print $2\" \"$3\" \"$7}'")
-    mp = mem.split()
-    if len(mp) >= 2 and mp[0].isdigit():
+    mp = first("MEM").split()
+    if len(mp) >= 2 and mp[0].isdigit() and mp[1].isdigit():
         total = int(mp[0]); used = int(mp[1])
         avail = int(mp[2]) if len(mp) > 2 and mp[2].isdigit() else max(total - used, 0)
         info["memory"] = {"total": total, "used": used, "available": avail,
@@ -877,9 +1027,8 @@ def api_system(sid: str, log: int = 0):
                           "available_h": _human_bytes(avail),
                           "percent": round(used / total * 100, 1) if total else 0}
 
-    _, df, _ = exec_cmd(s, "df -B1 -P -x tmpfs -x devtmpfs -x overlay -x squashfs 2>/dev/null")
     disks = []
-    for line in df.splitlines()[1:]:
+    for line in (sections.get("DISK") or [])[1:]:
         cols = line.split()
         if len(cols) >= 6 and cols[1].isdigit() and cols[2].isdigit():
             total = int(cols[1]); used = int(cols[2]); avail = int(cols[3])
@@ -889,29 +1038,21 @@ def api_system(sid: str, log: int = 0):
                           "percent": round(used / total * 100, 1) if total else 0})
     info["disks"] = disks
 
-    _, gpu, _ = exec_cmd(
-        s, "nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu "
-           "--format=csv,noheader,nounits 2>/dev/null")
     gpus = []
-    for line in gpu.splitlines():
+    for line in sections.get("GPU") or []:
         cols = [c.strip() for c in line.split(",")]
         if len(cols) >= 5 and cols[0]:
             gpus.append({"name": cols[0], "mem_total": cols[1] + " MB", "mem_used": cols[2] + " MB",
                          "util": cols[3] + " %", "temp": cols[4] + " °C"})
     if not gpus:
-        _, lspci, _ = exec_cmd(s, "lspci 2>/dev/null | grep -Ei 'vga|3d|display' | head -4")
         gpus = [{"name": x.split(": ", 1)[-1], "mem_total": "-", "mem_used": "-", "util": "-", "temp": "-"}
-                for x in lspci.splitlines() if x.strip()]
+                for x in (sections.get("GPU_LSP") or []) if x.strip()]
     info["gpus"] = gpus
 
-    _, ip, _ = exec_cmd(s, "hostname -I 2>/dev/null || ip -4 -o addr show 2>/dev/null | awk '{print $4}'")
-    info["ips"] = [x.split("/")[0] for x in ip.split()][:6]
-
-    _, uptime, _ = exec_cmd(s, "uptime -p 2>/dev/null || cut -d' ' -f1 /proc/uptime")
-    info["uptime"] = uptime.strip()
-
-    _, who, _ = exec_cmd(s, "whoami")
-    info["login_user"] = who.strip() or s.username
+    ip_txt = " ".join(sections.get("IP") or [])
+    info["ips"] = [x.split("/")[0] for x in ip_txt.split() if x.strip()][:6]
+    info["uptime"] = first("UPTIME")
+    info["login_user"] = first("WHO") or s.username
 
     if log:
         add_log("系统", "查看配置详情", f"{s.host} 硬件/系统信息", sid=sid, host=s.host)
@@ -1064,9 +1205,8 @@ def api_files_list(sid: str, path: str = ".", log: int = 0):
     s = get_session(sid)
     try:
         sftp = s.sftp()
-        with s.lock:
-            real = sftp.normalize(path or ".")
-            attrs = sftp.listdir_attr(real)
+        real = sftp.normalize(path or ".")
+        attrs = sftp.listdir_attr(real)
         entries = [_entry_dict(f"{real.rstrip('/')}/{a.filename}", a) for a in attrs]
         entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
         parent = real.rsplit("/", 1)[0] or "/"
@@ -1096,8 +1236,7 @@ class DeleteReq(BaseModel):
 def api_files_mkdir(sid: str, req: PathReq):
     s = get_session(sid)
     try:
-        with s.lock:
-            s.sftp().mkdir(req.path)
+        s.sftp().mkdir(req.path)
         add_log("文件", "新建文件夹", req.path, sid=sid, host=s.host)
         return {"ok": True}
     except Exception as e:
@@ -1109,8 +1248,7 @@ def api_files_mkdir(sid: str, req: PathReq):
 def api_files_rename(sid: str, req: RenameReq):
     s = get_session(sid)
     try:
-        with s.lock:
-            s.sftp().rename(req.old, req.new)
+        s.sftp().rename(req.old, req.new)
         add_log("文件", "重命名", f"{req.old} -> {req.new}", sid=sid, host=s.host)
         return {"ok": True}
     except Exception as e:
@@ -1137,8 +1275,7 @@ def api_files_delete(sid: str, req: DeleteReq):
     s = get_session(sid)
     for p in req.paths:
         try:
-            with s.lock:
-                _rm_tree(s.sftp(), p)
+            _rm_tree(s.sftp(), p)
             add_log("文件", "删除", p, sid=sid, host=s.host)
         except Exception as e:
             add_log("文件", "删除失败", f"{p}: {e}", sid=sid, host=s.host, level="error", ok=False)
@@ -1150,22 +1287,21 @@ def api_files_delete(sid: str, req: DeleteReq):
 def api_files_upload(sid: str, path: str = Form("."), files: list[UploadFile] = File(...)):
     s = get_session(sid)
     saved = []
+    # 大文件上传使用独立 SFTP 通道，避免长时间占用控制面共享通道
+    sftp = s.open_sftp(timeout=60.0)
     try:
-        sftp = s.sftp()
-        with s.lock:
-            base = sftp.normalize(path or ".")
+        base = sftp.normalize(path or ".")
         for f in files:
             name = os.path.basename(f.filename or "upload.bin")
             remote = f"{base.rstrip('/')}/{name}"
             f.file.seek(0)
-            with s.lock:
-                with sftp.open(remote, "wb") as rf:
-                    rf.set_pipelined(True)
-                    while True:
-                        chunk = f.file.read(262144)
-                        if not chunk:
-                            break
-                        rf.write(chunk)
+            with sftp.open(remote, "wb") as rf:
+                rf.set_pipelined(True)
+                while True:
+                    chunk = f.file.read(262144)
+                    if not chunk:
+                        break
+                    rf.write(chunk)
             size = f.file.tell() if hasattr(f.file, "tell") else None
             saved.append(remote)
             add_log("文件", "上传文件", f"{remote} ({_human_bytes(size or 0)})", sid=sid, host=s.host)
@@ -1173,65 +1309,155 @@ def api_files_upload(sid: str, path: str = Form("."), files: list[UploadFile] = 
     except Exception as e:
         add_log("文件", "上传失败", f"{path}: {e}", sid=sid, host=s.host, level="error", ok=False)
         raise HTTPException(500, f"上传失败: {e}")
+    finally:
+        try:
+            sftp.close()
+        except Exception:
+            pass
+
+
+def download_headers(filename: str, size: Optional[int] = None, disposition: str = "attachment") -> dict:
+    """RFC 6266 / RFC 5987 下载响应头：ASCII 兜底名 + UTF-8 filename*，中文文件名不会触发 latin-1 编码崩溃。"""
+    import re as _re
+    base = (filename or "download.bin").replace("\\", "/").rsplit("/", 1)[-1] or "download.bin"
+    ascii_name = _re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._") or "file.bin"
+    if len(ascii_name) > 120:
+        stem, dot, ext = ascii_name.rpartition(".")
+        ascii_name = (stem[:80] if stem else "file") + (dot + ext[:20] if dot else "")
+    disp = disposition if disposition in ("attachment", "inline") else "attachment"
+    headers = {
+        "Content-Disposition": f"{disp}; filename=\"{ascii_name}\"; filename*=UTF-8''{param_quote(base, safe='')}",
+        "Cache-Control": "no-store",
+    }
+    if size is not None and int(size) >= 0:
+        headers["Content-Length"] = str(int(size))
+    return headers
 
 
 @app.get("/api/files/{sid}/download")
 def api_files_download(sid: str, path: str, log: int = 1, preview: int = 0):
     s = get_session(sid)
+    # 独立 SFTP 通道下载：不挤占配置/轮询用的共享通道，且通道超时 30s 防永久阻塞
+    sftp = s.open_sftp(timeout=30.0)
     try:
-        sftp = s.sftp()
-        with s.lock:
-            attr = sftp.stat(path)
-        size_h = _human_bytes(attr.st_size or 0)
+        attr = sftp.stat(path)
+        size = int(attr.st_size or 0)
+        size_h = _human_bytes(size)
         if preview:
             add_log("文件", "打开预览", f"{path} ({size_h})", sid=sid, host=s.host)
         elif log:
             add_log("文件", "下载文件", f"{path} ({size_h})", sid=sid, host=s.host)
     except Exception as e:
+        try:
+            sftp.close()
+        except Exception:
+            pass
         add_log("文件", "下载失败", f"{path}: {e}", sid=sid, host=s.host, level="error", ok=False)
         raise HTTPException(404, f"文件不存在: {e}")
 
     filename = os.path.basename(path)
+    try:
+        sftp.close()
+    except Exception:
+        pass
 
     def gen():
-        # 复用会话级 SFTP 客户端（自带断线重连与缓存清理），只关闭文件句柄
-        rf = None
-        try:
-            rf = s.sftp().open(path, "rb")
-            while True:
-                data = rf.read(262144)
-                if not data:
-                    break
-                yield data
-        except Exception:
-            return
-        finally:
+        yield from iter_remote_file_blocks(s, path, size, chunk_size=1024 * 1024, workers=4)
+
+    import mimetypes
+    media = (mimetypes.guess_type(filename)[0] or "application/octet-stream") if preview else "application/octet-stream"
+    return StreamingResponse(gen(), media_type=media,
+                             headers=download_headers(filename, size=size, disposition="inline" if preview else "attachment"))
+
+
+def iter_remote_file_blocks(s: Session, path: str, size: int, chunk_size: int = 1024 * 1024, workers: int = 4):
+    """按块并行读取远端文件、严格按偏移顺序产出。
+
+    - 独立 SFTP 通道，不占用控制面共享 SFTP；
+    - 滑动窗口最多 workers 个块在飞，内存占用最多 ~4MB；
+    - 不使用 Paramiko prefetch（其后退线程在关闭后仍会继续发请求）；
+    - 通道超时 30s，生成器退出时必关闭所有句柄与通道。
+    """
+    import concurrent.futures as cf
+    if size <= 0:
+        return
+    nblocks = (size + chunk_size - 1) // chunk_size
+    nw = max(1, min(int(workers), nblocks, 4))
+    sftps: list = []
+    handles: list = []
+    locks = [threading.Lock() for _ in range(nw)]
+    executor = None
+
+    def read_block(slot: int, idx: int) -> bytes:
+        start = idx * chunk_size
+        end = min(size, start + chunk_size)
+        with locks[slot]:
+            h = handles[slot]
+            h.seek(start)
+            buf = bytearray()
+            while len(buf) < (end - start):
+                chunk = h.read(end - start - len(buf))
+                if not chunk:
+                    raise IOError(f"远端文件读取中断（已读 {len(buf)}/{end - start} 字节）")
+                buf.extend(chunk)
+            return bytes(buf)
+
+    try:
+        for _ in range(nw):
+            cl = s.open_sftp(timeout=30.0)
+            sftps.append(cl)
+            handles.append(cl.open(path, "rb"))
+        executor = cf.ThreadPoolExecutor(max_workers=nw, thread_name_prefix="dl-chunk")
+        pending: dict[int, object] = {}
+        next_submit = 0
+        next_yield = 0
+        for slot in range(nw):
+            if next_submit < nblocks:
+                pending[next_submit] = executor.submit(read_block, slot, next_submit)
+                next_submit += 1
+        while next_yield < nblocks:
+            fut = pending.pop(next_yield)
+            data = fut.result()  # 若超时或断线在此抛出异常，终止流而非静默截断
+            # 为刚释放的槽位补交下一个块（按模循环复用句柄，配锁保证互斥）
+            slot = next_yield % nw
+            if next_submit < nblocks:
+                pending[next_submit] = executor.submit(read_block, slot, next_submit)
+                next_submit += 1
+            next_yield += 1
+            yield data
+    finally:
+        if executor is not None:
             try:
-                if rf:
-                    rf.close()
+                executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        for h in handles:
+            try:
+                h.close()
+            except Exception:
+                pass
+        for cl in sftps:
+            try:
+                cl.close()
             except Exception:
                 pass
 
-    return StreamingResponse(gen(), media_type="application/octet-stream",
-                             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{param_quote(filename)}"})
 
-
-def param_quote(name: str) -> str:
+def param_quote(name: str, safe: str = "/") -> str:
     from urllib.parse import quote
-    return quote(name)
+    return quote(name, safe=safe)
 
 
 @app.get("/api/files/{sid}/read")
 def api_files_read(sid: str, path: str, log: int = 0):
     s = get_session(sid)
     try:
-        with s.lock:
-            sftp = s.sftp()
-            attr = sftp.stat(path)
-            if (attr.st_size or 0) > 2 * 1024 * 1024:
-                raise HTTPException(400, "文件超过 2MB, 不适合在线编辑")
-            with sftp.open(path, "rb") as rf:
-                data = rf.read()
+        sftp = s.sftp()
+        attr = sftp.stat(path)
+        if (attr.st_size or 0) > 2 * 1024 * 1024:
+            raise HTTPException(400, "文件超过 2MB, 不适合在线编辑")
+        with sftp.open(path, "rb") as rf:
+            data = rf.read()
         if log:
             add_log("文件", "打开编辑", path, sid=sid, host=s.host)
         return {"path": path, "content": data.decode("utf-8", "replace")}
@@ -1250,9 +1476,8 @@ class WriteReq(BaseModel):
 def api_files_write(sid: str, req: WriteReq):
     s = get_session(sid)
     try:
-        with s.lock:
-            with s.sftp().open(req.path, "w") as rf:
-                rf.write(req.content)
+        with s.sftp().open(req.path, "w") as rf:
+            rf.write(req.content)
         add_log("文件", "保存文件", req.path, sid=sid, host=s.host)
         return {"ok": True}
     except Exception as e:

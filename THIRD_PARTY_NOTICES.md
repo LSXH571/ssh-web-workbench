@@ -100,7 +100,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 本工具仅在用户主动点击下载/拉取时，从公网拉取以下第三方项目与模型权重。**它们不包含在本仓库或压缩包内**，其使用、修改与分发受各自许可证约束：
 
 - **AI Toolkit**：https://github.com/ostris/ai-toolkit （遵循该仓库许可证）
-- **lora-scripts-next（秋叶训练器）**：https://github.com/wochenlong/lora-scripts-next 及其安装的 Kohya 相关组件（遵循各仓库许可证）
+- **lora-scripts-next（秋叶训练器）**：https://github.com/wochenlong/lora-scripts-next 及其安装的 Kohya 相关组件（遵循各仓库许可证）。本工具中的「秋叶训练器」从该 GitHub 上游仓库拉取代码。
 - **模型权重**（Anima、MOSS-Image、Krea2 等）：托管于 HuggingFace / ModelScope，各模型遵循其模型卡片标注的许可证（如 Apache-2.0、Community License 等），**商用前请务必自行核对模型授权范围**。
 - **用户自定义添加的 Git 仓库或压缩包训练器**：由用户自行提供来源与用途，须遵守对应作者许可。
 
@@ -112,4 +112,4 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 - HuggingFace 镜像：`hf-mirror.com`、ModelScope（`modelscope.cn`）、HuggingFace 官方（`huggingface.co`）
 - PyPI 镜像：清华大学开源软件镜像站（`pypi.tuna.tsinghua.edu.cn`），失败回退官方 PyPI
 
-其中 HuggingFace Token 仅用于请求 `huggingface.co` 相关接口，不会发送给第三方镜像站；任务完成后自动清理含 Token 的临时配置文件。
+其中 HuggingFace Token 仅随请求发往 `huggingface.co` 及 HuggingFace 反向代理镜像 `hf-mirror.com`（用于受限仓库鉴权，hf-mirror 会将鉴权头转发给 HuggingFace），不会发送给 ModelScope 等其它第三方站点。

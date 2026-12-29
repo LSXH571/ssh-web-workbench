@@ -1,6 +1,6 @@
 # SSH Web 工作台（SSH Web Workbench）
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue)](https://github.com/LSXH571/ssh-web-workbench)
+[![Version](https://img.shields.io/badge/version-V1.0.1-blue)](https://github.com/LSXH571/ssh-web-workbench)
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.9%2B-yellow)](https://www.python.org/)
 
@@ -92,7 +92,7 @@ python launcher.py --version       # 查看版本号
 1. **远端仅支持 Linux**：远端 shell、`.desktop` 与虚拟环境均按 Linux 设计；本机客户端支持 Windows、Linux、macOS。单个底模常达 6～26 GB，请预留足够远端磁盘空间。
 2. **自定义训练器为启发式解析**：特殊仓库若未自动识别入口或端口，请手动填写「启动命令」和「端口」，或用「解析详情」重新解析、补装依赖。
 3. **首次部署耗时**：安装 PyTorch / CUDA 依赖与构建 Node 前端通常需 5～20 分钟。无 root 且无免密 sudo 的普通用户若缺 `git`、`python3-venv` 等基础包，需先请管理员安装。
-4. **安全提示**：本工具默认只监听 `127.0.0.1`，请勿改为 `0.0.0.0` 直接暴露到公网（页面可直接执行远端命令并读取已保存凭据）。HF Token 只发往 `huggingface.co` 域名，下载任务结束后自动清理临时配置。
+4. **安全提示**：本工具默认只监听 `127.0.0.1`，请勿改为 `0.0.0.0` 直接暴露到公网（页面可直接执行远端命令并读取已保存凭据）。HF Token 只发往 `huggingface.com` 与 `hf-mirror.com`（用于受限仓库鉴权）域名，不会发往 ModelScope 等其它站点，下载任务结束后自动清理临时配置。
 5. **第三方模型与代码许可**：通过本工具拉取的 AI Toolkit、lora-scripts-next 及各类模型权重（Anima / MOSS / Krea2 等）版权归各自作者所有，商用或二次分发前请自行查阅并遵守其各自许可证与使用条款。
 6. **远端桌面图标**：纯终端服务器不生成 `.desktop`（网页内功能不受影响）；GNOME / KDE 桌面首次双击图标可能需在右键菜单选择「允许启动」；noVNC 画面依赖远端 VNC 服务。
 
@@ -131,3 +131,24 @@ python build_exe.py
 本项目基于 [MIT License](./LICENSE) 开源，Copyright (c) 2026 **LSXH571**。
 
 本项目使用了多个优秀的开源组件（FastAPI、Paramiko、Uvicorn、PyYAML、xterm.js、noVNC、Lucide Icons 等），各自许可证与版权声明详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
+
+---
+
+## 修改日志
+
+### V1.0.1（2026-12-29）
+
+对比仓库上一上传版本（v3.0.3），本次新增功能与修复如下：
+
+**新增功能**
+- **每十秒自动刷新（防卡死）**：训练器页面每 10 秒只原地更新当前组件数据，不刷新整页、不退出、不离开当前页、不断开 SSH、不打断输入；附「立即刷新当前组件」「防卡死自愈」按钮，内嵌 WebUI 切走时自动挂起省流。
+- **产物批量下载与自选保存位置**：训练产物支持勾选后打包 ZIP 下载、中文文件名下载，并可在浏览器里选择保存到哪个本地文件夹。
+- **训练器界面宽距自由调节**：拖动上方自动刷新栏下沿、左侧图标栏右沿的细条，可上下、左右调整训练器界面宽高；拖到边缘可收起面板，双击细条或点「默认布局」恢复原样，刷新后自动记忆位置。
+- **Krea2 403 一键修复（本地优先 + 自动换源）**：点「修复 Krea2 403（本地优先+自动换源）」（启动 AI Toolkit 时也会自动执行）。训练加载权重时**先查本地**，有本地权重直接读本地文件；本地没有时**自动换源**，按 ModelScope（免授权）→ hf-mirror（带 HF Token）→ HuggingFace（带 HF Token）顺序下载到本地，落盘一次后后续直接用本地文件。
+
+**问题修复与仓库补全**
+- 修复 Krea2 改绑本地后仍反复报 `403 Cannot access gated repo`：原因是 AI Toolkit 网页表单里仍是旧仓库 ID `krea/Krea-2-Raw`，点保存/运行时会回写覆盖数据库。现已在训练加载代码（`krea2.py`，自动备份原文件）拦截并优先用本地权重，同时同步改绑数据库和已落盘的 `.job_config.json`（不动 Krea-2-Turbo 任务）。
+- 修复内置丹炉拉取、启动脚本模板变量未替换、执行时输出字面量 `{_q(...)}` 导致脚本出错的问题。
+- 修复训练器页面卡顿与并发操作偶发死锁的问题。
+- 补回仓库上一上传版漏传的 `ssh-web-workbench/trainer.py`（缺失会导致源码运行报 `ModuleNotFoundError: No module named 'trainer'`），并补充 `.gitignore`（忽略 `data/` 账号凭据、`logs/` 日志等）与 `.gitattributes`。
+- 版本号统一更新为 `V1.0.1`（`server.py`、`launcher.py`、`start.bat` 及重新打包的 `SSH工作台启动器.exe`），包内不含任何账号、密码或运行日志。
